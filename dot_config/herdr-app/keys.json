@@ -88,5 +88,16 @@
     "ctrl-j": "personal-navigation.j",
     "ctrl-k": "personal-navigation.k",
     "ctrl-l": "personal-navigation.l"
+  },
+  "mod:sesh": {
+    "ctrl-a": "sesh.all",
+    "ctrl-t": "sesh.spaces",
+    "ctrl-g": "sesh.configs",
+    "ctrl-x": "sesh.zoxide",
+    "ctrl-f": "sesh.find",
+    "ctrl-d": "sesh.kill",
+    "ctrl-r": "sesh.rename",
+    "ctrl-n": "sesh.down",
+    "ctrl-p": "sesh.up"
   }
 }

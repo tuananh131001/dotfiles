@@ -5,7 +5,7 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
-import { spaces, machines, panes, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout } from "herdr";
+import { spaces, machines, panes, run, openOverlay, checking, exec, hc, theme, shared, setShared, watchFolder, window, layout } from "herdr";
 import { statusList, statusDef, assignments, setStatus, NONE_ICON } from "./status.js";
 
 // Space status (editable list, see status.js), kept in shared "space.status".
@@ -109,6 +109,8 @@ export default class Spaces extends View {
   checkNew(cx) {
     const now = Date.now();
     const sp = spaces();
+    this.askNames(sp);
+    this.noteVisit(sp);
     for (const s of sp) if (!this.shown.has(s.id)) this.born[s.id] ??= now;
     const due = this.due(now, sp, panes());
     if (due.size) this.refreshGit(due, cx);
@@ -685,6 +687,35 @@ export default class Spaces extends View {
         .child(div().absolute().right(1).bottom(1).size(6).rounded(3).bg(statusDef(statuses()[w.id]).color)))
       .child(div().text_color(w.active ? t.foreground : t.muted).when(statuses()[w.id] === "DONE", e => e.opacity(0.55)).child(String(i + 1)))
       .child(div().absolute().right(5).text_color(tone(t, w.status)).child(glyph(w.status))));
+  }
+
+  // Ask for a name when a new, unnamed space shows up on this screen (any entry point:
+  // ⌘N, prefix N, + buttons, menus, pickers). The first look only records what exists,
+  // and only the shown space counts, so restored or remote spaces never prompt.
+  // Remember when each space was last shown (shared "space.visited": id -> ms), so the
+  // sesh picker can list spaces most recent first. Written only when the shown space changes.
+  noteVisit(sp) {
+    if (checking()) return;
+    const cur = sp.find((p) => p.active)?.id;
+    if (!cur || cur === this.lastShown) return;
+    this.lastShown = cur;
+    const seen = { ...(shared("space.visited") ?? {}), [cur]: Date.now() };
+    const ids = Object.keys(seen).sort((a, b) => seen[b] - seen[a]).slice(0, 200);
+    setShared("space.visited", Object.fromEntries(ids.map((id) => [id, seen[id]])));
+  }
+
+  askNames(sp) {
+    if (checking()) return;
+    const first = !this.seenSpaces;
+    this.seenSpaces ??= new Set();
+    for (const p of sp) {
+      if (this.seenSpaces.has(p.id)) continue;
+      this.seenSpaces.add(p.id);
+      if (first || p.named || !p.active) continue;
+      openOverlay({ mod: "prompt", kind: "dialog", width: 380,
+        props: { title: "Name this space", value: p.name, hint: "Esc keeps the automatic name.",
+                 command: { name: "space.rename", args: { id: p.id } } } });
+    }
   }
 
   render() {

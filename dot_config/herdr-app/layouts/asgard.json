@@ -60,7 +60,8 @@
           },
           "size": {
             "px": 69
-          }
+          },
+          "hidden": true
         }
       ],
       "size": {
@@ -164,7 +165,8 @@
           },
           "size": {
             "px": 28
-          }
+          },
+          "hidden": true
         }
       ],
       "resizable": false
@@ -185,23 +187,23 @@
     "image": "backgrounds/thor-storm.jpg",
     "fit": "cover"
   },
+  "colors": {
+    "canvas": "#00000000",
+    "chrome": "#0c101670",
+    "surface": "#161b2380"
+  },
   "terminal_padding": [
     14,
     12
   ],
+  "terminal_opacity": 0.55,
   "divider": {
     "width": 1,
     "color": "border"
   },
   "titlebar": "none",
   "traffic_lights": [
-    12,
-    16
-  ],
-  "terminal_opacity": 0.55,
-  "colors": {
-    "chrome": "#0c101670",
-    "canvas": "#00000000",
-    "surface": "#161b2380"
-  }
+    -200,
+    -200
+  ]
 }
