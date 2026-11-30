@@ -23,8 +23,32 @@ obj.license = "MIT - https://opensource.org/licenses/MIT"
 
 --- Translate.providers
 --- Variable
---- Providers to try, in order. Any of "claude", "opencode", "gemini".
-obj.providers = { "claude", "opencode", "gemini" }
+--- Providers to try, in order. Any of "claudeDaemon" (always-on `claude -p`),
+--- "claude" (a fresh `claude -p` per request), "opencode", "gemini".
+obj.providers = { "claudeDaemon", "claude", "opencode", "gemini" }
+
+--- Translate.claudeDaemon
+--- Variable
+--- Keep a `claude -p` process running in the background so translations skip
+--- CLI start-up. It is a private child of Hammerspoon, reachable only through
+--- its stdin/stdout pipes.
+obj.claudeDaemon = true
+
+--- Translate.claudeDaemonMaxJobs
+--- Variable
+--- Replace the daemon with a fresh one after this many jobs, so earlier texts
+--- don't build up as conversation context.
+obj.claudeDaemonMaxJobs = 10
+
+--- Translate.claudeDaemonMaxChars
+--- Variable
+--- Also replace the daemon once its jobs add up to this many characters.
+obj.claudeDaemonMaxChars = 20000
+
+--- Translate.claudeDaemonTimeout
+--- Variable
+--- Seconds to wait for the daemon before falling back to the next provider.
+obj.claudeDaemonTimeout = 20
 
 --- Translate.claudePath
 --- Variable
@@ -36,10 +60,11 @@ obj.claudePath = nil
 --- Model passed to `claude -p --model`.
 obj.claudeModel = "haiku"
 
---- Translate.claudeEffort
+--- Translate.claudeThinking
 --- Variable
---- Thinking effort passed to `claude -p --effort` ("low", "medium", "high"), or nil to omit.
-obj.claudeEffort = "low"
+--- Claude thinking: "off" disables it, otherwise the level passed to
+--- `claude -p --effort` ("low", "medium", "high", "xhigh", "max").
+obj.claudeThinking = "off"
 
 --- Translate.geminiModel
 --- Variable
@@ -323,10 +348,7 @@ end
 -- starting work means the provider is unavailable, for that reason.
 local PROVIDERS = {}
 
-PROVIDERS.claude = function(systemPrompt, text, done)
-  local claude = findClaude()
-  if not claude then return "CLI not found" end
-
+local function claudeArgs(systemPrompt, extra)
   local args = {
     "-p",
     "--model", obj.claudeModel,
@@ -336,12 +358,164 @@ PROVIDERS.claude = function(systemPrompt, text, done)
     "--disable-slash-commands",
     "--no-session-persistence",
     "--setting-sources", "",
-    "--output-format", "text",
   }
-  if obj.claudeEffort then
+  if obj.claudeThinking == "off" then
+    table.insert(args, "--settings")
+    table.insert(args, '{"alwaysThinkingEnabled":false}')
+  elseif obj.claudeThinking then
     table.insert(args, "--effort")
-    table.insert(args, obj.claudeEffort)
+    table.insert(args, obj.claudeThinking)
   end
+  for _, a in ipairs(extra) do table.insert(args, a) end
+  return args
+end
+
+local function claudeLabel()
+  local label = "claude " .. obj.claudeModel
+  if obj.claudeThinking then label = label .. " · " .. obj.claudeThinking .. " thinking" end
+  return label
+end
+
+-- Always-on Claude daemon -------------------------------------------------
+--
+-- A long-lived `claude -p --input-format stream-json` child of Hammerspoon.
+-- It is reached only through its stdin/stdout pipes (no socket, no port), so
+-- nothing but this Hammerspoon process can send it work. Skipping CLI start-up
+-- on every request is what makes it fast. It is recycled after a few jobs so
+-- earlier texts do not pile up as context, and restarted if it dies.
+
+-- Identifies our process when cleaning up a daemon orphaned by a reload.
+local DAEMON_MARKER = "Translate.spoon-daemon"
+local DAEMON_PID_KEY = "Translate.spoon.daemonPid"
+local DAEMON_SYSTEM_PROMPT = DAEMON_MARKER .. ": You are a translation and writing engine. "
+  .. "Every user message is a separate job, unrelated to any earlier message. "
+  .. "It holds an <instruction> and a <text>; \"the user message\" in the instruction means the <text>. "
+  .. "Apply the instruction to the text and output ONLY the result, without the tags, "
+  .. "commentary, explanation or surrounding quotes."
+
+local daemon = { task = nil, buffer = "", pending = nil, jobs = 0, chars = 0,
+                 failures = 0, restartTimer = nil, cleaned = false }
+local startDaemon
+
+local function finishPending(err, result)
+  local pending = daemon.pending
+  if not pending then return end
+  daemon.pending = nil
+  if pending.timer then pending.timer:stop() end
+  pending.done(err, result)
+end
+
+local function stopDaemon()
+  local t = daemon.task
+  daemon.task = nil
+  daemon.buffer = ""
+  if t and t:isRunning() then t:terminate() end
+end
+
+local function restartDaemonAfter(delay)
+  if daemon.restartTimer then daemon.restartTimer:stop() end
+  daemon.restartTimer = hs.timer.doAfter(delay, function()
+    daemon.restartTimer = nil
+    startDaemon()
+  end)
+end
+
+local function handleDaemonLine(line)
+  local ok, event = pcall(hs.json.decode, line)
+  if not ok or type(event) ~= "table" or event.type ~= "result" then return end
+
+  if event.is_error then
+    finishPending("claude daemon: " .. tostring(event.result or event.subtype or "error"))
+  else
+    daemon.failures = 0
+    finishPending(nil, trim(type(event.result) == "string" and event.result or ""))
+  end
+
+  if daemon.jobs >= obj.claudeDaemonMaxJobs or daemon.chars >= obj.claudeDaemonMaxChars then
+    stopDaemon()
+    startDaemon()
+  end
+end
+
+startDaemon = function()
+  if daemon.task and daemon.task:isRunning() then return true end
+  local claude = findClaude()
+  if not claude then return false end
+
+  daemon.jobs, daemon.chars, daemon.buffer = 0, 0, ""
+  local t
+  t = hs.task.new(claude, function(exitCode, _, stderr)
+    if daemon.task ~= t then return end -- a recycled process
+    daemon.task = nil
+    local detail = trim(stderr or "")
+    if detail == "" then detail = "exit code " .. tostring(exitCode) end
+    finishPending("claude daemon exited: " .. detail)
+    daemon.failures = daemon.failures + 1
+    restartDaemonAfter(math.min(300, 2 ^ daemon.failures))
+  end, function(_, stdout)
+    if daemon.task ~= t then return false end
+    daemon.buffer = daemon.buffer .. (stdout or "")
+    while true do
+      local line, rest = daemon.buffer:match("^([^\n]*)\n(.*)$")
+      if not line then break end
+      daemon.buffer = rest
+      handleDaemonLine(line)
+    end
+    return true
+  end, claudeArgs(DAEMON_SYSTEM_PROMPT,
+    { "--input-format", "stream-json", "--output-format", "stream-json", "--verbose" }))
+
+  t:setWorkingDirectory(os.getenv("TMPDIR") or "/tmp")
+  if not t:start() then return false end
+  daemon.task = t
+  hs.settings.set(DAEMON_PID_KEY, t:pid())
+  return true
+end
+
+-- Kill the daemon left over from before a Hammerspoon reload (only the PID we
+-- recorded, and only if it is still that claude daemon), then start ours.
+local function cleanAndStartDaemon()
+  local pid = tonumber(hs.settings.get(DAEMON_PID_KEY))
+  if pid then
+    local command = hs.execute("/bin/ps -p " .. pid .. " -o command= 2>/dev/null") or ""
+    if command:find("claude", 1, true) and command:find(DAEMON_MARKER, 1, true) then
+      hs.execute("/bin/kill " .. pid)
+    end
+    hs.settings.clear(DAEMON_PID_KEY)
+  end
+  daemon.cleaned = true
+  startDaemon()
+end
+
+PROVIDERS.claudeDaemon = function(systemPrompt, text, done)
+  if not obj.claudeDaemon then return "disabled" end
+  if not daemon.cleaned then return "still starting" end
+  if not startDaemon() then return "could not start claude CLI" end
+
+  local content = "<instruction>\n" .. systemPrompt .. "\n</instruction>\n<text>\n" .. text .. "\n</text>"
+  local message = {
+    type = "user",
+    message = { role = "user", content = { { type = "text", text = content } } },
+  }
+
+  daemon.jobs = daemon.jobs + 1
+  daemon.chars = daemon.chars + #content
+  daemon.pending = {
+    done = function(err, result) done(err, result, claudeLabel() .. " · daemon") end,
+    timer = hs.timer.doAfter(obj.claudeDaemonTimeout, function()
+      finishPending("claude daemon: timed out after " .. obj.claudeDaemonTimeout .. "s")
+      stopDaemon()
+      startDaemon()
+    end),
+  }
+  daemon.task:setInput(hs.json.encode(message) .. "\n")
+end
+
+PROVIDERS.claude = function(systemPrompt, text, done)
+  local claude = findClaude()
+  if not claude then return "CLI not found" end
+
+  local args = claudeArgs(systemPrompt, { "--output-format", "text" })
 
   local timer
   local timedOut = false
@@ -357,9 +531,7 @@ PROVIDERS.claude = function(systemPrompt, text, done)
       if detail == "" then detail = "exited with code " .. tostring(exitCode) end
       return done("claude: " .. detail)
     end
-    local label = "claude " .. obj.claudeModel
-    if obj.claudeEffort then label = label .. " · " .. obj.claudeEffort .. " effort" end
-    done(nil, trim(stdout or ""), label)
+    done(nil, trim(stdout or ""), claudeLabel())
   end, args)
 
   task:setWorkingDirectory(os.getenv("TMPDIR") or "/tmp")
@@ -457,6 +629,7 @@ local function complete(progressLabel, title, systemPrompt, text)
     local name = obj.providers[index]
     if not name then
       busy = false
+      obj.lastResult = { errors = errors, elapsed = hs.timer.secondsSinceEpoch() - startTime }
       fail(#errors > 0 and table.concat(errors, "\n") or "no providers configured")
       return
     end
@@ -482,6 +655,7 @@ local function complete(progressLabel, title, systemPrompt, text)
         progress = nil
       end
       local elapsed = hs.timer.secondsSinceEpoch() - startTime
+      obj.lastResult = { provider = name, model = modelLabel, elapsed = elapsed, text = result, errors = errors }
       hs.pasteboard.setContents(result)
       showPopup(title, text, result, string.format("%.2fs", elapsed), modelLabel)
     end)
@@ -695,6 +869,42 @@ function obj:bindHotkeys(mapping)
     choose = function() self:chooseAndTranslate() end,
     polish = function() self:polish() end,
   }, mapping)
+  return self
+end
+
+--- Translate.lastResult
+--- Variable
+--- Details of the last job: provider, model, elapsed seconds, text, errors.
+obj.lastResult = nil
+
+--- Translate:init()
+--- Method
+--- Called by hs.loadSpoon. Starts the Claude daemon on the next run loop, so
+--- settings changed right after hs.loadSpoon still apply.
+function obj:init()
+  daemon.initTimer = hs.timer.doAfter(0, function()
+    daemon.initTimer = nil
+    if obj.claudeDaemon then
+      cleanAndStartDaemon()
+    else
+      daemon.cleaned = true
+    end
+  end)
+  return self
+end
+
+--- Translate:daemonPid()
+--- Method
+--- Process ID of the running Claude daemon, or nil.
+function obj:daemonPid()
+  return daemon.task and daemon.task:isRunning() and daemon.task:pid() or nil
+end
+
+--- Translate:stopDaemon()
+--- Method
+--- Stop the Claude daemon. It starts again on the next translation.
+function obj:stopDaemon()
+  stopDaemon()
   return self
 end
 
