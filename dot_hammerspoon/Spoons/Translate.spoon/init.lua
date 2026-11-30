@@ -1,7 +1,12 @@
 --- === Translate ===
 ---
---- Translate the current selection between Japanese and English using
---- DeepSeek V4 Flash on the OpenCode Go gateway.
+--- Translate the current selection between Japanese and English.
+---
+--- Providers are tried in the order of `Translate.providers`; when one is
+--- unavailable (CLI missing, no API key) or fails, the next one is used:
+---  * claude   - `claude -p --model haiku` (Claude Code CLI)
+---  * opencode - DeepSeek V4 Flash on the OpenCode Go gateway
+---  * gemini   - Google Gemini API
 ---
 --- The translation is shown in a popup and copied to the clipboard.
 ---
@@ -15,6 +20,37 @@ obj.version = "2.0"
 obj.author = "anh.nt <anh.nt@raksul.com>"
 obj.homepage = "https://github.com/anhnt/spoon-translate"
 obj.license = "MIT - https://opensource.org/licenses/MIT"
+
+--- Translate.providers
+--- Variable
+--- Providers to try, in order. Any of "claude", "opencode", "gemini".
+obj.providers = { "claude", "opencode", "gemini" }
+
+--- Translate.claudePath
+--- Variable
+--- Path to the `claude` CLI. When nil, common install locations are searched.
+obj.claudePath = nil
+
+--- Translate.claudeModel
+--- Variable
+--- Model passed to `claude -p --model`.
+obj.claudeModel = "haiku"
+
+--- Translate.claudeEffort
+--- Variable
+--- Thinking effort passed to `claude -p --effort` ("low", "medium", "high"), or nil to omit.
+obj.claudeEffort = "low"
+
+--- Translate.geminiModel
+--- Variable
+--- Gemini model name.
+obj.geminiModel = "gemini-flash-latest"
+
+--- Translate.geminiApiKey
+--- Variable
+--- Gemini API key. When nil, the key is read from the macOS Keychain item
+--- with service name `gemini`, then from the GEMINI_API_KEY environment variable.
+obj.geminiApiKey = nil
 
 --- Translate.baseUrl
 --- Variable
@@ -65,6 +101,14 @@ obj.maxSelectionLength = 20000
 local MODEL = "deepseek-v4.1-flash"
 local CURL = "/usr/bin/curl"
 local KEYCHAIN_SERVICE = "opencode-go"
+local GEMINI_KEYCHAIN_SERVICE = "gemini"
+local GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models/"
+local CLAUDE_CANDIDATES = {
+  os.getenv("HOME") .. "/.local/bin/claude",
+  os.getenv("HOME") .. "/.claude/local/claude",
+  "/opt/homebrew/bin/claude",
+  "/usr/local/bin/claude",
+}
 local SESSION_ID = hs.host.uuid()
 
 local LANGUAGES = {
@@ -74,6 +118,7 @@ local LANGUAGES = {
 }
 
 local task = nil
+local busy = false
 local chooserModal = nil
 local chooserAlert = nil
 local chooserTimer = nil
@@ -100,7 +145,7 @@ local function closePopup()
   end
 end
 
-local function showPopup(title, source, translation, elapsedText)
+local function showPopup(title, source, translation, elapsedText, modelLabel)
   closePopup()
 
   local screen = hs.screen.mainScreen():frame()
@@ -135,9 +180,9 @@ local function showPopup(title, source, translation, elapsedText)
   <h1>%s</h1>
   <div class="source">%s</div>
   <div class="result">%s</div>
-  <footer>%s · %s thinking · Copied to clipboard · %s · press Esc to close</footer>
+  <footer>%s · Copied to clipboard · %s · press Esc to close</footer>
 </body></html>
-]], escapeHtml(title), escapeHtml(source), escapeHtml(translation), escapeHtml(MODEL), escapeHtml(obj.thinking), escapeHtml(elapsedText))
+]], escapeHtml(title), escapeHtml(source), escapeHtml(translation), escapeHtml(modelLabel), escapeHtml(elapsedText))
 
   webview = hs.webview.new(frame)
     :windowStyle({ "titled", "closable", "utility", "HUD" })
@@ -173,15 +218,40 @@ local function getSelection()
   return nil
 end
 
-local function getApiKey()
-  if obj.apiKey and obj.apiKey ~= "" then
-    return obj.apiKey
-  end
-  local output, ok = hs.execute("/usr/bin/security find-generic-password -s " .. KEYCHAIN_SERVICE .. " -w 2>/dev/null")
+local function keychainSecret(service)
+  local output, ok = hs.execute("/usr/bin/security find-generic-password -s " .. service .. " -w 2>/dev/null")
   if not ok then return nil end
   local key = trim(output or "")
   if key == "" then return nil end
   return key
+end
+
+local function getApiKey()
+  if obj.apiKey and obj.apiKey ~= "" then
+    return obj.apiKey
+  end
+  return keychainSecret(KEYCHAIN_SERVICE)
+end
+
+local function getGeminiApiKey()
+  if obj.geminiApiKey and obj.geminiApiKey ~= "" then
+    return obj.geminiApiKey
+  end
+  local key = keychainSecret(GEMINI_KEYCHAIN_SERVICE)
+  if key then return key end
+  key = os.getenv("GEMINI_API_KEY")
+  if key and key ~= "" then return key end
+  return nil
+end
+
+local function findClaude()
+  if obj.claudePath then
+    return hs.fs.attributes(obj.claudePath) and obj.claudePath or nil
+  end
+  for _, path in ipairs(CLAUDE_CANDIDATES) do
+    if hs.fs.attributes(path) then return path end
+  end
+  return nil
 end
 
 local function curlQuote(s)
@@ -200,24 +270,117 @@ local function describeError(status, body)
   return "HTTP " .. status .. ": " .. message
 end
 
-local function complete(progressLabel, title, systemPrompt, text)
-  if task and task:isRunning() then
-    fail("a translation is already running")
-    return
+-- Run curl with the request body (and the secret header) passed through a
+-- config on stdin, so neither shows up in the process list. Calls
+-- done(nil, body) on HTTP 200, or done(errorMessage) otherwise.
+local function curlJson(url, secretHeader, extraHeaders, body, done)
+  local config = "header = " .. curlQuote(secretHeader) .. "\n"
+    .. "data-binary = " .. curlQuote(body) .. "\n"
+
+  local args = {
+    "-sS",
+    "--max-time", tostring(obj.timeout),
+    "-K", "-",
+    "-w", "\n%{http_code}",
+    "-H", "Content-Type: application/json",
+    "-H", "User-Agent: Translate.spoon/" .. obj.version,
+  }
+  for _, h in ipairs(extraHeaders or {}) do
+    table.insert(args, "-H")
+    table.insert(args, h)
   end
-  if #text > obj.maxSelectionLength then
-    fail("text too long (" .. #text .. " characters)")
-    return
+  table.insert(args, url)
+
+  task = hs.task.new(CURL, function(exitCode, stdout, stderr)
+    task = nil
+    if exitCode == 28 then
+      return done("timed out after " .. obj.timeout .. "s")
+    end
+    if exitCode ~= 0 then
+      local detail = trim(stderr or "")
+      if detail == "" then detail = "curl exited with code " .. tostring(exitCode) end
+      return done(detail)
+    end
+    local responseBody, status = (stdout or ""):match("^(.*)\n(%d+)$")
+    if not status then
+      return done("unreadable response")
+    end
+    if status ~= "200" then
+      return done(describeError(status, responseBody))
+    end
+    done(nil, responseBody)
+  end, args)
+
+  task:setInput(config)
+  if not task:start() then
+    task = nil
+    done("could not run " .. CURL)
+  end
+end
+
+-- Each provider is function(systemPrompt, text, done), calling
+-- done(err, result, modelLabel) when finished. Returning a string instead of
+-- starting work means the provider is unavailable, for that reason.
+local PROVIDERS = {}
+
+PROVIDERS.claude = function(systemPrompt, text, done)
+  local claude = findClaude()
+  if not claude then return "CLI not found" end
+
+  local args = {
+    "-p",
+    "--model", obj.claudeModel,
+    "--system-prompt", systemPrompt,
+    "--tools", "",
+    "--strict-mcp-config",
+    "--disable-slash-commands",
+    "--no-session-persistence",
+    "--setting-sources", "",
+    "--output-format", "text",
+  }
+  if obj.claudeEffort then
+    table.insert(args, "--effort")
+    table.insert(args, obj.claudeEffort)
   end
 
+  local timer
+  local timedOut = false
+  task = hs.task.new(claude, function(exitCode, stdout, stderr)
+    if timer then timer:stop() end
+    task = nil
+    if timedOut then
+      return done("claude: timed out after " .. obj.timeout .. "s")
+    end
+    if exitCode ~= 0 then
+      local detail = trim(stderr or "")
+      if detail == "" then detail = trim(stdout or "") end
+      if detail == "" then detail = "exited with code " .. tostring(exitCode) end
+      return done("claude: " .. detail)
+    end
+    local label = "claude " .. obj.claudeModel
+    if obj.claudeEffort then label = label .. " · " .. obj.claudeEffort .. " effort" end
+    done(nil, trim(stdout or ""), label)
+  end, args)
+
+  task:setWorkingDirectory(os.getenv("TMPDIR") or "/tmp")
+  task:setInput(text)
+  if not task:start() then
+    task = nil
+    return "could not run " .. claude
+  end
+  timer = hs.timer.doAfter(obj.timeout, function()
+    if task and task:isRunning() then
+      timedOut = true
+      task:terminate()
+    end
+  end)
+end
+
+PROVIDERS.opencode = function(systemPrompt, text, done)
   local apiKey = getApiKey()
   if not apiKey then
-    fail("no API key; run: security add-generic-password -s " .. KEYCHAIN_SERVICE .. " -a $USER -w")
-    return
+    return "no API key (security add-generic-password -s " .. KEYCHAIN_SERVICE .. " -a $USER -w)"
   end
-
-  closePopup()
-  progress = hs.alert.show(progressLabel, 3600)
 
   local request = {
     model = MODEL,
@@ -232,72 +395,104 @@ local function complete(progressLabel, title, systemPrompt, text)
     request.thinking = { type = "enabled" }
     request.reasoning_effort = obj.thinking
   end
-  local body = hs.json.encode(request)
 
-  local config = "header = " .. curlQuote("Authorization: Bearer " .. apiKey) .. "\n"
-    .. "data-binary = " .. curlQuote(body) .. "\n"
+  curlJson(obj.baseUrl .. "/chat/completions", "Authorization: Bearer " .. apiKey,
+    { "x-opencode-session: " .. SESSION_ID }, hs.json.encode(request), function(err, body)
+      if err then return done("opencode: " .. err) end
+      local ok, decoded = pcall(hs.json.decode, body)
+      local choice = ok and type(decoded) == "table" and type(decoded.choices) == "table" and decoded.choices[1]
+      local content = type(choice) == "table" and type(choice.message) == "table" and choice.message.content
+      done(nil, type(content) == "string" and trim(content) or "", MODEL .. " · " .. obj.thinking .. " thinking")
+    end)
+end
 
-  local args = {
-    "-sS",
-    "--max-time", tostring(obj.timeout),
-    "-K", "-",
-    "-w", "\n%{http_code}",
-    "-H", "Content-Type: application/json",
-    "-H", "x-opencode-session: " .. SESSION_ID,
-    "-H", "User-Agent: Translate.spoon/" .. obj.version,
-    obj.baseUrl .. "/chat/completions",
+PROVIDERS.gemini = function(systemPrompt, text, done)
+  local apiKey = getGeminiApiKey()
+  if not apiKey then
+    return "no API key (security add-generic-password -s " .. GEMINI_KEYCHAIN_SERVICE .. " -a $USER -w)"
+  end
+
+  local request = {
+    system_instruction = { parts = { { text = systemPrompt } } },
+    contents = { { role = "user", parts = { { text = text } } } },
   }
 
-  local startTime = hs.timer.secondsSinceEpoch()
+  curlJson(GEMINI_BASE_URL .. obj.geminiModel .. ":generateContent", "x-goog-api-key: " .. apiKey,
+    nil, hs.json.encode(request), function(err, body)
+      if err then return done("gemini: " .. err) end
+      local ok, decoded = pcall(hs.json.decode, body)
+      local candidate = ok and type(decoded) == "table" and type(decoded.candidates) == "table" and decoded.candidates[1]
+      local parts = type(candidate) == "table" and type(candidate.content) == "table" and candidate.content.parts
+      local result = ""
+      if type(parts) == "table" then
+        for _, part in ipairs(parts) do
+          if type(part.text) == "string" and not part.thought then result = result .. part.text end
+        end
+      end
+      done(nil, trim(result), obj.geminiModel)
+    end)
+end
 
-  task = hs.task.new(CURL, function(exitCode, stdout, stderr)
-    if progress then
-      hs.alert.closeSpecific(progress)
-      progress = nil
-    end
-    task = nil
-
-    if exitCode == 28 then
-      fail("timed out after " .. obj.timeout .. "s")
-      return
-    end
-    if exitCode ~= 0 then
-      local detail = trim(stderr or "")
-      if detail == "" then detail = "curl exited with code " .. tostring(exitCode) end
-      fail(detail)
-      return
-    end
-
-    local responseBody, status = (stdout or ""):match("^(.*)\n(%d+)$")
-    if not status then
-      fail("unreadable response from gateway")
-      return
-    end
-    if status ~= "200" then
-      fail(describeError(status, responseBody))
-      return
-    end
-
-    local ok, decoded = pcall(hs.json.decode, responseBody)
-    local choice = ok and type(decoded) == "table" and type(decoded.choices) == "table" and decoded.choices[1]
-    local content = type(choice) == "table" and type(choice.message) == "table" and choice.message.content
-    local result = type(content) == "string" and trim(content) or ""
-    if result == "" then
-      fail("empty response from " .. MODEL)
-      return
-    end
-
-    local elapsed = hs.timer.secondsSinceEpoch() - startTime
-    hs.pasteboard.setContents(result)
-    showPopup(title, text, result, string.format("%.2fs", elapsed))
-  end, args)
-
-  task:setInput(config)
-
-  if not task:start() then
-    task = nil
-    fail("could not run " .. CURL)
+local function complete(progressLabel, title, systemPrompt, text)
+  if busy then
+    fail("a translation is already running")
+    return
   end
+  if #text > obj.maxSelectionLength then
+    fail("text too long (" .. #text .. " characters)")
+    return
+  end
+
+  closePopup()
+  busy = true
+  progress = hs.alert.show(progressLabel, 3600)
+
+  local startTime = hs.timer.secondsSinceEpoch()
+  local errors = {}
+  local index = 0
+
+  local tryNext
+  tryNext = function()
+    index = index + 1
+    local name = obj.providers[index]
+    if not name then
+      busy = false
+      fail(#errors > 0 and table.concat(errors, "\n") or "no providers configured")
+      return
+    end
+
+    local provider = PROVIDERS[name]
+    if not provider then
+      table.insert(errors, "unknown provider: " .. tostring(name))
+      return tryNext()
+    end
+
+    local unavailable = provider(systemPrompt, text, function(err, result, modelLabel)
+      if not err and (result == nil or result == "") then
+        err = name .. ": empty response"
+      end
+      if err then
+        table.insert(errors, err)
+        return tryNext()
+      end
+
+      busy = false
+      if progress then
+        hs.alert.closeSpecific(progress)
+        progress = nil
+      end
+      local elapsed = hs.timer.secondsSinceEpoch() - startTime
+      hs.pasteboard.setContents(result)
+      showPopup(title, text, result, string.format("%.2fs", elapsed), modelLabel)
+    end)
+
+    if type(unavailable) == "string" then
+      table.insert(errors, name .. ": " .. unavailable)
+      return tryNext()
+    end
+  end
+
+  tryNext()
 end
 
 --- Translate:translate(direction)
@@ -315,7 +510,7 @@ function obj:translate(direction)
     return self
   end
 
-  if task and task:isRunning() then
+  if busy then
     fail("a translation is already running")
     return self
   end
@@ -400,7 +595,7 @@ end
 function obj:chooseAndTranslate()
   exitChooser()
 
-  if task and task:isRunning() then
+  if busy then
     fail("a translation is already running")
     return self
   end
@@ -439,7 +634,7 @@ end
 --- Returns:
 ---  * The Translate object
 function obj:polish()
-  if task and task:isRunning() then
+  if busy then
     fail("a translation is already running")
     return self
   end
