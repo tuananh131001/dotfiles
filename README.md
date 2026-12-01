@@ -37,3 +37,21 @@ chezmoi re-add ~/.tmux.conf
 ```bash
 chezmoi re-add
 ```
+
+### Encrypted files (age)
+
+Secrets (`encrypted_*.age`) are encrypted with age. The private key lives at
+`~/.config/chezmoi/key.txt`, is never committed, and is backed up in Bitwarden.
+
+On a new machine, restore the key before applying:
+```bash
+mkdir -p ~/.config/chezmoi
+# paste the key from Bitwarden into ~/.config/chezmoi/key.txt, then
+chmod 600 ~/.config/chezmoi/key.txt
+chezmoi init     # prompts for the public key (the "# public key: age1..." line in key.txt)
+chezmoi apply
+```
+
+To create a brand-new key instead: `chezmoi age-keygen --output ~/.config/chezmoi/key.txt`.
+
+Add a secret: `chezmoi add --encrypt <file>`.

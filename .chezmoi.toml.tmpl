@@ -1,0 +1,9 @@
+{{- $ageRecipient := promptStringOnce . "ageRecipient" "age public key (age1..., from ~/.config/chezmoi/key.txt)" -}}
+encryption = "age"
+
+[age]
+    identity = "~/.config/chezmoi/key.txt"
+    recipient = {{ $ageRecipient | quote }}
+
+[data]
+    ageRecipient = {{ $ageRecipient | quote }}
