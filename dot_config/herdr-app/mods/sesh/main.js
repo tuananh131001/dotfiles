@@ -341,15 +341,15 @@ export default class Sesh extends View {
       let text = "";
       try {
         if (r.kind === "agent") {
-          text = (await hc(["read", r.address, "--lines", "18"])).stdout;
+          text = (await hc(["read", r.address, "--lines", "32"])).stdout;
         } else if (r.kind === "space") {
           const tab = r.space.tabs.find((t) => t.active) ?? r.space.tabs[0];
           const ps = panes().filter((p) => p.tab === tab?.id && p.terminal);
           const p = ps.find((p) => p.focused) ?? ps[0];
-          if (p) text = (await hc(["read", p.terminal, "--lines", "14"])).stdout;
+          if (p) text = (await hc(["read", p.terminal, "--lines", "32"])).stdout;
         } else {
           const dir = r.kind === "config" ? r.config.path.replace(/^~(?=\/|$)/, this.home) : r.path;
-          text = (await exec("ls", ["-1p", dir])).stdout.split("\n").slice(0, 24).join("\n");
+          text = (await exec("ls", ["-1p", dir])).stdout.split("\n").slice(0, 34).join("\n");
         }
       } catch (e) { text = String(e?.message ?? e); }
       this.preview[r.key] = text.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "").replace(/\s+$/, "");
@@ -521,7 +521,7 @@ export default class Sesh extends View {
           .child(div().flex_1().truncate().text_color(tb.active ? t.foreground : t.muted).child(tb.name))
           .child(this.statusTag(t, tb.status))))))
       .when(sel?.kind !== "machine", (el) => el.child(div().flex_1().min_h(0).overflow_hidden().rounded(6).bg(t.background).p(8).text_size(11.5).text_color(t.muted)
-        .child(v_flex().children((this.preview[sel?.key] ?? (sel ? "…" : "")).split("\n").slice(-24).map((l) =>
+        .child(v_flex().children((this.preview[sel?.key] ?? (sel ? "…" : "")).split("\n").slice(-34).map((l) =>
           div().whitespace_nowrap().child(l || " "))))));
 
     const empty = this.picking ? "no machine matches" : agentView ? `no agents${this.machine === null ? "" : " on " + this.machineLabel()}`
@@ -550,7 +550,7 @@ export default class Sesh extends View {
         cx.notify();
       })
       .child(h_flex().flex_1().min_h(0).pt(8)
-        .child(v_flex().w(470).flex_none().h_full().pb(4).child(list))
+        .child(v_flex().w(600).flex_none().h_full().pb(4).child(list))
         .child(preview))
       .child(div().h(1).mx(12).bg(t.border))
       .child(header)
