@@ -17,7 +17,7 @@ jobs:
     steps:
       - name: Bootstrap base system
         run: |
-          dnf install -y git sudo chezmoi curl
+          dnf install -y git sudo chezmoi curl openssh-clients
           useradd -m -s /bin/bash tester
           echo 'tester ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/tester
 
@@ -29,13 +29,16 @@ jobs:
           cp -a "$GITHUB_WORKSPACE" /home/tester/.local/share/chezmoi
           chown -R tester:tester /home/tester
 
-      - name: Authenticate private agent-expert repo
+      - name: Authenticate private agent-expert repo (Forgejo deploy key)
         env:
-          AGENT_EXPERT_TOKEN: ${{ secrets.AGENT_EXPERT_TOKEN }}
+          AGENT_EXPERT_SSH_KEY: ${{ secrets.AGENT_EXPERT_SSH_KEY }}
         run: |
-          repo=https://github.com/tuananh131001/agent-expert
-          sudo -iu tester git config --global \
-            "url.https://x-access-token:${AGENT_EXPERT_TOKEN}@github.com/tuananh131001/agent-expert.insteadOf" "$repo"
+          ssh_dir=/home/tester/.ssh
+          install -d -m 700 -o tester -g tester "$ssh_dir"
+          printf '%s\n' "$AGENT_EXPERT_SSH_KEY" > "$ssh_dir/id_ed25519"
+          ssh-keyscan -p 2222 git.anhydride.dev > "$ssh_dir/known_hosts"
+          chmod 600 "$ssh_dir/id_ed25519"
+          chown tester:tester "$ssh_dir"/*
 
       - name: chezmoi apply
         env:

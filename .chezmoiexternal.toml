@@ -16,7 +16,7 @@
 
 [".local/share/agent-expert"]
     type = "git-repo"
-    url = "https://github.com/tuananh131001/agent-expert.git"
+    url = "ssh://git@git.anhydride.dev:2222/anhnt/agent-expert.git"
     refreshPeriod = "1h"
     [".local/share/agent-expert".pull]
         args = ["--ff-only"]
