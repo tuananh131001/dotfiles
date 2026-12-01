@@ -95,7 +95,6 @@
     "ctrl-g": "sesh.configs",
     "ctrl-x": "sesh.zoxide",
     "ctrl-f": "sesh.find",
-    "ctrl-d": "sesh.kill",
     "ctrl-r": "sesh.rename",
     "ctrl-n": "sesh.down",
     "ctrl-p": "sesh.up",
@@ -105,6 +104,11 @@
     "ctrl-o": "sesh.pin",
     "ctrl-s": "sesh.machine",
     "ctrl-k": "sesh.up",
-    "ctrl-j": "sesh.down"
+    "ctrl-j": "sesh.down",
+    "ctrl-h": "sesh.fold",
+    "ctrl-l": "sesh.open",
+    "space": "sesh.space",
+    "ctrl-d": "sesh.kill",
+    "ctrl-v": "sesh.mark"
   }
 }

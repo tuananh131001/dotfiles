@@ -78,6 +78,8 @@ export default class Sesh extends View {
     this.configs = [];
     this.found = [];
     this.preview = {};
+    this.marked = new Set(); // row keys marked with Ctrl+V / ⌘-click / Shift-click (spaces "s:", agents "a:")
+    this.anchor = null;      // where a Shift-click range starts
     this.input = InputState.new({ placeholder: "" });
     this.picking = false; // ^s: the list shows machines; Enter applies one, Esc goes back
     this.saved = "";      // the view's query while picking
@@ -89,7 +91,8 @@ export default class Sesh extends View {
     });
     this.input.on("submit", (_e, cx) => {
       const r = this.rows()[this.at];
-      this.picking ? this.closePicker(r) : this.go(r, cx);
+      if (this.pending) this.confirmPending(true);
+      else this.picking ? this.closePicker(r) : this.go(r, cx);
       cx.notify();
     });
     this.input.focus();
@@ -197,8 +200,11 @@ export default class Sesh extends View {
   command(c, cx) {
     const sel = this.rows()[this.at];
     const agentView = this.view === "agents";
+    if (this.pending && c !== "kill") return; // the confirm card takes Enter / Ctrl+D / Esc only
     if (c === "view") this.toggleView();
     else if (c === "machine") this.picking ? this.move(1) : this.openPicker();
+    else if (c === "space" && this.picking && !this.filter) this.closePicker(sel);
+    else if (c === "space" && this.picking) this.input.replace(" ");
     else if (this.picking) return; // view filters and actions wait until a machine is picked
     else if (c === "all") agentView ? this.setAgentMode("all") : this.setMode("all", cx);
     else if (c === "spaces") this.setMode("space", cx);
@@ -208,21 +214,122 @@ export default class Sesh extends View {
     else if (c === "needs") this.setAgentMode("needs");
     else if (c === "working") this.setAgentMode("working");
     else if (c === "idle") this.setAgentMode("idle");
-    else if (c === "kill") this.kill(sel);
+    else if (c === "kill") this.pending ? this.confirmPending(true) : this.marks().length ? this.killMarked() : this.kill(sel);
+    else if (c === "mark") this.mark(sel);
     else if (c === "rename") this.rename(sel);
     else if (c === "pin" && sel?.kind === "agent") run("terminal.pin", { terminal: sel.address, pinned: !sel.agent?.pinned });
+    else if (c === "fold") this.fold(sel, true);
+    else if (c === "space") {
+      // Space picks the row while the search is empty; otherwise it types a space.
+      if (this.filter) this.input.replace(" ");
+      else this.go(sel);
+    }
+    else if (c === "open") this.fold(sel, false);
     else if (c === "down") this.move(-1);
     else if (c === "up") this.move(1);
   }
 
-  kill(sel) {
-    if (sel?.kind === "space") { this.close(); run("space.close", { id: sel.space.id }); }
-    else if (sel?.kind === "agent") {
-      this.close();
-      openOverlay({ mod: "confirm", kind: "dialog", width: 380, props: {
-        title: `Kill ${sel.label}?`, detail: `${sel.address} · ${sel.where}. Its sub-agents end too.`,
-        command: { name: "terminal.kill", args: { terminal: sel.address } } } });
+  // Machine groups: connected machines start open, unreachable ones collapsed. Folding a connected
+  // machine is kept in shared "sesh.folded"; opening an unreachable one lasts while sesh is open.
+  isFolded(m) {
+    return m.up ? Boolean((shared("sesh.folded") ?? {})[m.value]) : !(this.opened ??= new Set()).has(m.value);
+  }
+  setFolded(m, folded) {
+    if (m.up) {
+      const f = { ...(shared("sesh.folded") ?? {}) };
+      if (folded) f[m.value] = true; else delete f[m.value];
+      setShared("sesh.folded", f);
+    } else {
+      this.opened ??= new Set();
+      folded ? this.opened.delete(m.value) : this.opened.add(m.value);
     }
+  }
+  // sel: a header or a row; fold its machine (true) or open it (false), keeping the selection on it.
+  fold(sel, folded) {
+    if (!sel || this.picking) return;
+    const value = sel.kind === "head" ? sel.value : sel.mkey;
+    const m = this.machineRows().find((x) => x.value === value);
+    if (!m || this.isFolded(m) === folded) return;
+    this.setFolded(m, folded);
+    const rows = this.rows();
+    const i = folded ? rows.findIndex((r) => r.kind === "head" && r.value === value)
+      : rows.findIndex((r) => r.mkey === value);
+    this.at = Math.max(0, i);
+  }
+  selectable(r) { return r && (r.kind !== "head" || r.folded); }
+
+  // Marked rows that still exist, in this view (spaces or agents), from the unfiltered list.
+  marks() {
+    const all = this.view === "agents" ? this.agentRows() : this.spaceRows();
+    return all.filter((r) => this.marked.has(r.key));
+  }
+  markable(r) { return r && (r.kind === "space" || r.kind === "agent"); }
+  // Ctrl+V: mark or unmark the row (a header: all of that machine's rows), then move to the next.
+  mark(sel) {
+    if (!sel || this.picking) return;
+    if (sel.kind === "head") {
+      const all = (this.view === "agents" ? this.agentRows() : this.spaceRows()).filter((r) => this.markable(r) && r.mkey === sel.value);
+      const on = all.every((r) => this.marked.has(r.key));
+      for (const r of all) on ? this.marked.delete(r.key) : this.marked.add(r.key);
+    } else if (this.markable(sel)) {
+      this.marked.has(sel.key) ? this.marked.delete(sel.key) : this.marked.add(sel.key);
+      this.anchor = sel.key;
+    }
+    this.move(1);
+  }
+  // ⌘-click toggles one row; Shift-click marks everything between the last marked row and this one.
+  clickMark(r, e) {
+    if (!this.markable(r)) return;
+    const rows = this.rows();
+    const from = rows.findIndex((x) => x.key === this.anchor), to = rows.findIndex((x) => x.key === r.key);
+    if (e.modifiers.shift && from >= 0) {
+      for (let k = Math.min(from, to); k <= Math.max(from, to); k++) if (this.markable(rows[k])) this.marked.add(rows[k].key);
+    } else {
+      this.marked.has(r.key) ? this.marked.delete(r.key) : this.marked.add(r.key);
+    }
+    this.anchor = r.key;
+    this.at = to;
+  }
+  // Close/kill ask inside sesh (a card over the list): Enter or Ctrl+D confirms, Esc cancels, and
+  // sesh stays open afterwards so you can keep going.
+  killMarked() {
+    const rows = this.marks();
+    if (!rows.length) return;
+    const agentsView = rows[0].kind === "agent";
+    const n = rows.length, names = rows.map((r) => r.label);
+    this.pending = agentsView ? {
+      title: `Kill ${n} agent${n > 1 ? "s" : ""}?`,
+      detail: `${names.join(", ")}. Their sub-agents end too.`,
+      commands: rows.map((r) => ({ name: "terminal.kill", args: { terminal: r.address } })),
+    } : {
+      title: `Close ${n} space${n > 1 ? "s" : ""}?`,
+      detail: `${names.join(", ")}. Their terminals and agents end.`,
+      commands: rows.map((r) => ({ name: "space.close", args: { id: r.space.id, confirmed: true } })),
+    };
+  }
+
+  kill(sel) {
+    if (sel?.kind === "space") {
+      const n = sel.space.tabs.length;
+      this.pending = {
+        title: `Close space ${sel.space.name}?`,
+        detail: `${n} tab${n === 1 ? "" : "s"}${sel.space.machine ? " on " + sel.space.machine : ""}. Its terminals and agents end.`,
+        commands: [{ name: "space.close", args: { id: sel.space.id, confirmed: true } }] };
+    } else if (sel?.kind === "agent") {
+      this.pending = {
+        title: `Kill ${sel.label}?`, detail: `${sel.address} · ${sel.where}. Its sub-agents end too.`,
+        commands: [{ name: "terminal.kill", args: { terminal: sel.address } }] };
+    }
+  }
+
+  confirmPending(yes) {
+    const p = this.pending;
+    this.pending = null;
+    if (!yes || !p) return;
+    for (const c of p.commands) run(c.name, c.args);
+    this.marked.clear();
+    this.anchor = null;
+    this.preview = {};
   }
 
   rename(sel) {
@@ -239,8 +346,17 @@ export default class Sesh extends View {
   }
 
   move(d) {
-    const n = this.rows().length;
-    if (n) this.at = (this.at + d + n) % n;
+    const rows = this.rows(), n = rows.length;
+    if (!n) return;
+    const step = Math.sign(d) || 1;
+    for (let k = 0; k < Math.abs(d); k++) {
+      let i = this.at;
+      for (let tries = 0; tries < n; tries++) {
+        i = (i + step + n) % n;
+        if (this.selectable(rows[i])) break;
+      }
+      this.at = i;
+    }
   }
 
   rows(raw = this.filter) {
@@ -259,11 +375,27 @@ export default class Sesh extends View {
       const mname = (r) => (r.kind === "agent" ? machineOf(r.address) : r.kind === "space" ? r.space.machine : null) ?? "local this computer";
       out = out.filter((r) => at.every((w) => fuzzy(mname(r), w)));
     }
-    if (!q) return out.slice(0, 500);
-    return out.map((r) => {
-      const m = fuzzy(r.label, q) ?? (r.extra && fuzzy(`${r.label} ${r.extra}`, q) ? { score: 0, hits: [] } : null);
-      return { ...r, m };
-    }).filter((r) => r.m).sort((a, b) => b.m.score - a.m.score).slice(0, 500);
+    return this.group(out, q);
+  }
+
+  // Bottom-up: this computer nearest the prompt, then connected machines, then unreachable ones at
+  // the top. Each header comes after its rows in the array, so it is drawn above them.
+  group(items, q) {
+    const by = {};
+    for (const r of items) (by[r.mkey ?? HERE] ??= []).push(r);
+    const out = [];
+    const machinesInOrder = this.machineRows().slice(1); // this computer, connected, unreachable
+    for (const m of machinesInOrder) {
+      if (!this.onMachine(m.value === HERE ? null : m.value)) continue;
+      let list = by[m.value] ?? [];
+      if (q) list = list.map((r) => ({ ...r, m: fuzzy(r.label, q) ?? (r.extra && fuzzy(`${r.label} ${r.extra}`, q) ? { score: 0, hits: [] } : null) }))
+        .filter((r) => r.m).sort((a, b) => b.m.score - a.m.score);
+      if (!list.length && (q || m.up)) continue;
+      const folded = !q && this.isFolded(m);
+      if (!folded) out.push(...list.slice(0, 400));
+      out.push({ ...m, kind: "head", key: `h:${m.value}`, folded, count: list.length });
+    }
+    return out;
   }
 
   spaceRows() {
@@ -276,21 +408,21 @@ export default class Sesh extends View {
       const seen = shared("space.visited") ?? {};
       const when = (s) => (s.active ? Infinity : seen[s.id] ?? -1);
       const ordered = sp.filter((s) => this.onMachine(s.machine)).sort((a, b) => (when(b) - when(a)) || (a.index - b.index));
-      for (const s of ordered) out.push({ kind: "space", key: `s:${s.id}`, label: s.name, extra: s.machine ?? "", space: s });
+      for (const s of ordered) out.push({ kind: "space", key: `s:${s.id}`, label: s.name, extra: s.machine ?? "", space: s, mkey: s.machine ?? HERE });
     }
     if (!local) return out;
     if (want("config")) {
       for (const c of this.configs) {
         const open = sp.find((s) => s.name === c.name);
         if (this.mode === "all" && open) continue; // already listed as a space
-        out.push({ kind: "config", key: `c:${c.name}`, label: c.name, config: c, open });
+        out.push({ kind: "config", key: `c:${c.name}`, label: c.name, config: c, open, mkey: HERE });
       }
     }
     const openDirs = new Set([...sp.map((s) => s.folder), ...panes().map((p) => p.cwd)].filter(Boolean));
     if (want("zoxide")) {
-      for (const d of this.zoxide) if (!openDirs.has(d)) out.push({ kind: "zoxide", key: `z:${d}`, label: this.tilde(d), path: d });
+      for (const d of this.zoxide) if (!openDirs.has(d)) out.push({ kind: "zoxide", key: `z:${d}`, label: this.tilde(d), path: d, mkey: HERE });
     }
-    if (want("find")) for (const d of this.found) out.push({ kind: "find", key: `f:${d}`, label: this.tilde(d), path: d });
+    if (want("find")) for (const d of this.found) out.push({ kind: "find", key: `f:${d}`, label: this.tilde(d), path: d, mkey: HERE });
     return out;
   }
 
@@ -315,7 +447,7 @@ export default class Sesh extends View {
         const status = typeof t.status === "string" ? t.status : null;
         out.push({ kind: "agent", key: `a:${t.address}`, address: t.address, depth, sub: true, status,
           label: t.name || t.agent || t.address, extra: `${t.agent ?? ""} ${t.where ?? ""}`,
-          where: t.where ?? "", program: t.program, term: t });
+          where: t.where ?? "", program: t.program, term: t, mkey: machineOf(t.address) ?? HERE });
       }
     };
     const ordered = list.filter((a) => keep(a.status))
@@ -325,13 +457,14 @@ export default class Sesh extends View {
       const label = a.pane_name || a.title || a.program?.name || a.address;
       out.push({ kind: "agent", key: `a:${a.address}`, address: a.address, depth: 0, status: a.status, agent: a,
         label, extra: `${a.program?.name ?? ""} ${a.space_name} ${a.tab_name}`,
-        where: `${a.space_name} · ${a.tab_index}`, program: a.program });
+        where: `${a.space_name} · ${a.tab_index}`, program: a.program, mkey: machineOf(a.address) ?? HERE });
     }
     return out;
   }
 
   go(r) {
     if (!r) return;
+    if (r.kind === "head") return this.fold(r, !r.folded);
     this.close();
     if (r.kind === "agent") return r.agent ? run("agent.focus", { terminal: r.address }) : run("terminal.peek", { terminal: r.address });
     if (r.kind === "space") return run("space.select", { id: r.space.id });
@@ -347,7 +480,7 @@ export default class Sesh extends View {
   }
 
   loadPreview(r, cx) {
-    if (!r || r.kind === "machine" || r.key in this.preview) return;
+    if (!r || r.kind === "machine" || r.kind === "head" || r.key in this.preview) return;
     this.preview[r.key] = null;
     cx.spawn(async (cx) => {
       let text = "";
@@ -379,6 +512,23 @@ export default class Sesh extends View {
     });
     return h_flex().flex_1().min_w(0).overflow_hidden().whitespace_nowrap().children(segs.map((g) =>
       div().flex_none().text_color(g.h ? t.ansi2 : on ? t.foreground : r.sub ? t.dim : t.muted).when(g.h, (d) => d.font_bold()).child(g.s)));
+  }
+
+  confirmCard(t) {
+    const p = this.pending;
+    const btn = (id, label, primary, act) => h_flex().id(id).h(30).px(14).items_center().rounded(7).cursor_pointer()
+      .border_1().border_color(primary ? t.blocked : t.input).bg(primary ? t.blocked : t.raised)
+      .text_color(primary ? "#ffffff" : t.foreground).text_size(12).hover((s) => s.opacity(0.88))
+      .on_click((_e, cx) => { act(); cx.notify(); }).child(label);
+    return div().absolute().top(0).left(0).right(0).bottom(0).bg("#05080fa0").flex().items_center().justify_center()
+      .child(v_flex().id("sh-confirm").w(460).p(18).gap(10).rounded(10).border_1().border_color(t.blocked).bg(t.popover)
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .child(h_flex().items_center().child(div().flex_1().text_size(15).font_semibold().text_color(t.foreground).child(p.title))
+          .child(div().text_size(11).text_color(t.dim).child("esc")))
+        .child(div().text_size(12).text_color(t.muted).child(p.detail))
+        .child(h_flex().pt(6).gap(8).justify_end()
+          .child(btn("sh-no", "Cancel  esc", false, () => this.confirmPending(false)))
+          .child(btn("sh-yes", "Confirm  ↵ / ^d", true, () => this.confirmPending(true)))));
   }
 
   machinePreview(t, r) {
@@ -424,20 +574,47 @@ export default class Sesh extends View {
     const rows = this.rows();
     const total = rows.length;
     this.at = Math.min(this.at, Math.max(0, total - 1));
+    if (total && !this.selectable(rows[this.at])) {
+      const i = rows.findIndex((r, k) => k >= this.at && this.selectable(r));
+      this.at = i >= 0 ? i : Math.max(0, rows.findIndex((r) => this.selectable(r)));
+    }
     const visibleN = Math.max(1, Math.floor((this.listH ?? 400) / ROW));
     if (this.at < this.top) this.top = this.at;
     if (this.at >= this.top + visibleN) this.top = this.at - visibleN + 1;
     const sel = rows[this.at];
     const color = { space: t.accent, config: t.muted, zoxide: t.ansi6, find: t.ansi5, agent: t.ansi5 };
 
+    const head = (r, i) => {
+      const on = i === this.at;
+      const c = machineColor(t, r.value);
+      return h_flex().id(`sh-${r.key}`).h(ROW).flex_none().px(10).gap(8).items_center().cursor_pointer()
+        .when(!r.folded, (el) => el.mt(4))
+        .when(on, (el) => el.bg(t.selected ?? t.hover))
+        .hover((el) => el.bg(t.hover))
+        .on_click((_e, cx) => { this.fold(r, !r.folded); cx.notify(); })
+        .child(div().w(3).h(ROW - 6).flex_none().rounded(1).when(on, (d) => d.bg(t.accent)))
+        .child(div().w(10).flex_none().text_color(c).child(r.folded ? "▸" : "▾"))
+        .child(div().flex_none().text_color(c).font_semibold().when(!r.up, (d) => d.opacity(0.7)).child(`${r.icon} ${r.label}`))
+        .child(div().flex_1().truncate().text_size(11).text_color(t.dim).child(this.machineMeta(r)))
+        .when(r.blocked > 0, (e) => e.child(div().flex_none().text_size(11).text_color(t.blocked).child(`● ${r.blocked}`)))
+        .when(r.working > 0, (e) => e.child(div().flex_none().text_size(11).text_color(t.working).child(`◐ ${r.working}`)));
+    };
+
     const row = (r, i) => {
+      if (r.kind === "head") return head(r, i);
       const on = i === this.at;
       const s = r.space;
       return h_flex().id(`sh-${r.key}`).h(ROW).flex_none().px(10).gap(9).items_center().cursor_pointer()
         .when(on, (el) => el.bg(t.selected ?? t.hover))
         .hover((el) => el.bg(t.hover))
-        .on_click((_e, cx) => { if (on) this.go(r); else { this.at = i; cx.notify(); } })
+        .when(this.marked.has(r.key), (el) => el.bg(t.selected ?? t.hover))
+        .on_click((e, cx) => {
+          if (e.modifiers?.platform || e.modifiers?.control || e.modifiers?.shift) this.clickMark(r, e);
+          else if (on) this.go(r); else this.at = i;
+          cx.notify();
+        })
         .child(div().w(3).h(ROW - 6).flex_none().rounded(1).when(on, (d) => d.bg(t.accent)))
+        .when(r.kind !== "machine", (el) => el.child(div().w(12).flex_none().text_color(t.accent).child(this.marked.has(r.key) ? "●" : "")))
         .when(r.kind === "agent", (el) => el
           .when(r.depth > 0, (e) => e.child(div().w(r.depth * 16 - 4).flex_none().text_right().text_color(t.dim).child("└")))
           .child(div().w(16).flex_none().flex().justify_center().text_color(t.muted)
@@ -445,7 +622,6 @@ export default class Sesh extends View {
           .child(this.label(t, r, on))
           .when(Boolean(r.agent?.pinned), (e) => e.child(div().flex_none().text_size(11).text_color(t.accent).child("")))
           .child(div().flex_none().max_w(150).truncate().text_size(11).text_color(t.dim).child(r.where))
-          .when(Boolean(machineOf(r.address)) && this.machine === null, (e) => e.child(div().flex_none().text_size(11).text_color(machineColor(t, machineOf(r.address))).child(`${ICON.server} ${machineOf(r.address)}`)))
           .child(this.statusTag(t, r.status, r.sub)))
         .when(r.kind === "machine", (el) => el
           .child(div().w(16).flex_none().text_color(r.value === null ? t.muted : machineColor(t, r.value)).when(!r.up, (d) => d.opacity(0.55)).child(r.icon))
@@ -455,11 +631,9 @@ export default class Sesh extends View {
           .when(r.working > 0, (e) => e.child(div().flex_none().text_size(11).text_color(t.working).child(`◐ ${r.working}`)))
           .when(r.value === this.machine, (e) => e.child(div().flex_none().text_size(11).text_color(t.dim).child("(current)"))))
         .when(r.kind !== "agent" && r.kind !== "machine", (el) => el
-          .child(div().w(14).flex_none().text_color(machineColor(t, s?.machine ?? null)).child(s?.machine ? ICON.server : ICON.local))
           .child(div().w(16).flex_none().text_color(color[r.kind]).child(ICON[r.kind]))
           .child(this.label(t, r, on))
           .when(r.kind === "space", (el) => el
-            .when(Boolean(s.machine) && this.machine === null, (e) => e.child(div().flex_none().text_size(11).text_color(machineColor(t, s.machine)).child(s.machine)))
             .child(this.statusTag(t, s.status))
             .when(s.active, (e) => e.child(div().text_size(11).text_color(t.dim).child("(current)"))))
           .when(r.kind === "config" && Boolean(r.open), (el) => el.child(div().text_size(11).text_color(t.dim).child("open"))));
@@ -495,7 +669,7 @@ export default class Sesh extends View {
       .child(div().text_color(t.ansi3).child("⚡"))
       .when(this.picking, (el) => el.child(div().text_color(t.ansi3).child("machine ›")))
       .child(Input.new(this.input).flex_1().h_full().text_size(13).text_color(t.foreground))
-      .child(div().text_size(11.5).text_color(t.dim).child(`${total}/${this.rows("").length}`));
+      .child(div().text_size(11.5).text_color(t.dim).child(`${rows.filter((r) => r.kind !== "head").length}/${this.rows("").filter((r) => r.kind !== "head").length}${this.marks().length ? ` · ${this.marks().length} marked` : ""}`));
 
     const kbd = (k, text, act, hi) => h_flex().id(`sh-k-${k}`).flex_none().gap(4).items_center().cursor_pointer()
       .on_click((_e, cx) => { act(); cx.notify(); })
@@ -508,9 +682,11 @@ export default class Sesh extends View {
       .child(kbd("esc", "back", () => this.closePicker(null)))
     : h_flex().gap(14).px(12).pt(4).pb(7).text_size(11).border_t(1).border_color(t.border)
       .child(kbd("tab", agentView ? "spaces" : "agents", () => this.toggleView(), true))
-      .child(kbd("↵", agentView ? "focus" : "go", () => this.go(sel)))
-      .child(kbd("↑↓", "move", () => {}))
-      .child(kbd("^d", agentView ? "kill" : "close", () => this.kill(sel)))
+      .child(kbd("↵ ␣", sel?.kind === "head" ? "open" : agentView ? "focus" : "go", () => this.go(sel)))
+      .child(kbd("^j ^k", "move", () => {}))
+      .child(kbd("^h ^l", "fold / open", () => this.fold(sel, !(sel?.kind === "head" && sel.folded)), true))
+      .child(kbd("^v", "mark", () => this.mark(sel)))
+      .child(kbd("^d", (agentView ? "kill" : "close") + (this.marks().length ? ` ${this.marks().length}` : ""), () => (this.marks().length ? this.killMarked() : this.kill(sel)), this.marks().length > 0))
       .child(kbd("^r", "rename", () => this.rename(sel)))
       .when(agentView, (el) => el.child(kbd("^o", sel?.agent?.pinned ? "unpin" : "pin", () => this.command("pin"))))
       .child(kbd("^s", "machine", () => this.openPicker()))
@@ -518,14 +694,14 @@ export default class Sesh extends View {
 
     this.loadPreview(sel, cx);
 
-    const previewTitle = !sel ? "" : sel.kind === "machine" ? sel.label : sel.kind === "agent"
+    const previewTitle = !sel ? "" : sel.kind === "machine" || sel.kind === "head" ? sel.label : sel.kind === "agent"
       ? `${sel.label} · ${sel.program?.name ?? "agent"} · ${sel.address}`
       : sel.kind === "space" ? `${sel.space.name}${sel.space.branch ? "  " + sel.space.branch : ""}`
       : sel.kind === "config" ? `${sel.config.name} · ${sel.config.path}` : sel.label;
 
     const preview = v_flex().flex_1().min_w(0).h_full().border_l(1).border_color(t.border).p(12).gap(8).overflow_hidden()
       .child(div().text_size(12).text_color(t.accent).truncate().child(previewTitle))
-      .when(sel?.kind === "machine", (el) => el.child(this.machinePreview(t, sel)))
+      .when(sel?.kind === "machine" || sel?.kind === "head", (el) => el.child(this.machinePreview(t, sel)))
       .when(sel?.kind === "agent", (el) => el.child(h_flex().gap(8).text_size(12).text_color(t.muted)
         .child(div().flex_1().truncate().child(sel.agent ? `${sel.agent.space_name} › ${sel.agent.tab_name}` : `sub-agent · ${sel.where}`))
         .child(this.statusTag(t, sel.status))))
@@ -534,7 +710,7 @@ export default class Sesh extends View {
           .child(div().w(18).text_color(t.dim).child(String(tb.index)))
           .child(div().flex_1().truncate().text_color(tb.active ? t.foreground : t.muted).child(tb.name))
           .child(this.statusTag(t, tb.status))))))
-      .when(sel?.kind !== "machine", (el) => el.child(div().flex_1().min_h(0).overflow_hidden().rounded(6).bg(t.background).p(8).text_size(11.5).text_color(t.muted)
+      .when(sel?.kind !== "machine" && sel?.kind !== "head", (el) => el.child(div().flex_1().min_h(0).overflow_hidden().rounded(6).bg(t.background).p(8).text_size(11.5).text_color(t.muted)
         .child(v_flex().children((this.preview[sel?.key] ?? (sel ? "…" : "")).split("\n").slice(-34).map((l) =>
           div().whitespace_nowrap().child(l || " "))))));
 
@@ -546,13 +722,15 @@ export default class Sesh extends View {
       .children(rows.slice(this.top, this.top + visibleN).map((r, k) => row(r, this.top + k)).reverse())
       .when(!total, (el) => el.child(div().px(12).py(8).text_color(t.dim).text_size(12).child(empty)));
 
-    return v_flex().id("sesh").key_context("Sesh").track_focus(this.handle).size_full().bg(t.popover).border_1().border_color(t.accent).rounded(10)
+    return v_flex().id("sesh").relative().key_context("Sesh").track_focus(this.handle).size_full().bg(t.popover).border_1().border_color(t.accent).rounded(10)
       .overflow_hidden().font_family(mono).text_size(13).text_color(t.foreground)
       .on_action("sesh_view", (_e, cx) => { if (!this.picking) { this.toggleView(); cx.notify(); } })
       .on_key_down((e, cx) => {
         const k = e.key, ctrl = e.modifiers.control;
         if (k === "escape") {
+          if (this.pending) { this.confirmPending(false); cx.stop_propagation(); cx.notify(); return; }
           if (this.picking) { this.closePicker(null); cx.stop_propagation(); cx.notify(); return; }
+          if (this.marked.size) { this.marked.clear(); this.anchor = null; cx.stop_propagation(); cx.notify(); return; }
           return this.close();
         }
         if (k === "down" || (ctrl && k === "n")) this.move(-1);
@@ -569,6 +747,7 @@ export default class Sesh extends View {
       .child(div().h(1).mx(12).bg(t.border))
       .child(header)
       .child(prompt)
-      .child(hints);
+      .child(hints)
+      .when(Boolean(this.pending), (el) => el.child(this.confirmCard(t)));
   }
 }
