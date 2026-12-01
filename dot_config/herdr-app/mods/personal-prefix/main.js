@@ -2,7 +2,7 @@
 // No terminal input is sent on cancellation.
 import { View, div } from 'gpui-kit';
 import { v_flex, h_flex } from 'gpui-base';
-import { run, theme, props, closeOverlay, focused, hc, notify, panes, settings, nextCommand, readTextFile, writeTextFile, appHome } from 'herdr';
+import { run, theme, props, closeOverlay, focused, hc, notify, panes, settings, nextCommand, readTextFile, writeTextFile, appHome, setShared } from 'herdr';
 
 // [key, description, command, args]; grouped like which-key's columns.
 const GROUPS = [
@@ -16,7 +16,7 @@ const GROUPS = [
     ['z', 'zoom', 'pane.zoom'], ['x', 'close pane', 'pane.close'],
   ]},
   { name: 'spaces', items: [
-    ['o', 'sesh', 'mod.open', {name: 'sesh'}], ['N', 'new space', 'space.new'],
+    ['o', 'sesh', 'mod.open', {name: 'sesh'}], ['A', 'sesh agents', 'mod.open', {name: 'sesh'}], ['N', 'new space', 'space.new'],
     ['W', 'rename space', 'space.rename'], ['D', 'close space', 'space.close'],
     ['G', 'worktree', 'mod.open', {name: 'worktree'}], ['K', 'space board', 'mod.open', {name: 'space-board'}],
   ]},
@@ -110,6 +110,8 @@ export default class Prefix extends View {
     if (e.modifiers.shift && key === '\\') key = '|';
     if (e.modifiers.shift && key === '/') key = '?';
     const action = !e.modifiers.control && !e.modifiers.platform && !e.modifiers.alt && bindings[key];
+    // Prefix + o opens sesh on the last view used; Prefix + A opens it on the agents view.
+    if (key === 'A') setShared('sesh.view', 'agents');
     if (action) run(action[0], action[1] ?? {});
     else notify({title: 'Prefix', body: `No action for ${e.keystroke}`, level: 'info'});
   }

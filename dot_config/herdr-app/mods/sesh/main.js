@@ -1,18 +1,24 @@
-// sesh-style session picker (https://github.com/joshmedeski/sesh), opened by Ctrl+A o.
-// One fzf-like list: Herdr spaces (sesh's tmux sessions), sessions from ~/.config/sesh/sesh.toml
-// (configs) and zoxide folders. ⚡ prompt, ^key filters in the header, preview on the right.
-// Keys come through keys.json "mod:sesh" (Ctrl+A is the global prefix otherwise).
+// sesh-style picker (https://github.com/joshmedeski/sesh), opened by Ctrl+A o (Ctrl+A A: agents).
+// Two views, flipped with Tab: spaces (Herdr spaces = sesh's tmux sessions, sessions from
+// ~/.config/sesh/sesh.toml, zoxide folders) and agents (every agent, sub-agents under their
+// parent). ^s narrows either view to one machine. fzf's default layout: list grows up from the
+// ⚡ prompt, preview on the right. View and machine are kept in shared "sesh.view" / "sesh.machine".
+// Ctrl keys come through keys.json "mod:sesh" (Ctrl+A is the global prefix otherwise).
 
-import { View, div } from "gpui-kit";
+import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { spaces, panes, run, hc, exec, home, theme, props, closeOverlay, openOverlay, nextCommand, readTextFile, checking, shared } from "herdr";
+import { spaces, panes, agents, terminals, machines, run, hc, exec, home, theme, props, closeOverlay, openOverlay,
+  nextCommand, readTextFile, checking, shared, setShared } from "herdr";
 
-const ICON = { space: "", config: "", zoxide: "", find: "" };
-const MODES = [
+const ICON = { all: "󰍹", local: "", server: "󰒋", space: "", config: "", zoxide: "", find: "", agent: "", machine: "" };
+const SPACE_MODES = [
   ["all", "^a", "all"], ["space", "^t", "spaces"], ["config", "^g", "configs"],
   ["zoxide", "^x", "zoxide"], ["find", "^f", "find"],
 ];
+const AGENT_MODES = [["all", "^a", "all"], ["needs", "^b", "needs you"], ["working", "^w", "working"], ["idle", "^e", "idle"]];
+const RANK = { blocked: 0, done: 1, working: 2, idle: 3 };
 const ROW = 24;
+const HERE = "@here"; // machine filter value for this computer (null = every machine)
 
 // fzf-ish: subsequence match, bonus for runs and word starts. Returns null or {score, hits}.
 function fuzzy(text, q) {
@@ -40,10 +46,19 @@ function parseSeshToml(text) {
   return out.filter((s) => s.name && s.path);
 }
 
+// "vps/t7" -> "vps"; "t7" -> null (this computer).
+const machineOf = (address) => (address?.includes("/") ? address.split("/")[0] : null);
+
+function programIcon(p, color) {
+  if (!p?.icon) return null;
+  return p.tint ? svg(p.icon).size(13).flex_none().text_color(color) : image(p.icon).w(13).h(13).flex_none();
+}
+
 export default class Sesh extends View {
   init(_props, cx) {
     this.home = home();
-    this.mode = "all";
+    this.mode = "all";   // spaces view filter
+    this.amode = "all";  // agents view filter
     this.filter = "";
     this.at = 0;
     this.top = 0;
@@ -52,12 +67,35 @@ export default class Sesh extends View {
     this.found = [];
     this.preview = {};
     this.input = InputState.new({ placeholder: "" });
-    this.input.on("change", (_e, cx) => { this.filter = this.input.value(); this.at = 0; this.top = 0; cx.notify(); });
-    this.input.on("submit", (_e, cx) => this.go(this.rows()[this.at], cx));
+    this.picking = false; // ^s: the list shows machines; Enter applies one, Esc goes back
+    this.saved = "";      // the view's query while picking
+    this.mstate = {};     // machine name -> hc state ("connected", "unreachable", ...)
+    this.input.on("change", (_e, cx) => {
+      const v = this.input.value();
+      if (v === this.filter) return;
+      this.filter = v; this.reset(); cx.notify();
+    });
+    this.input.on("submit", (_e, cx) => {
+      const r = this.rows()[this.at];
+      this.picking ? this.closePicker(r) : this.go(r, cx);
+      cx.notify();
+    });
     this.input.focus();
     cx.timer.after(400, () => this.input.focus());
     this.handle = cx.focus_handle();
+    // Herdr/GPUI use Tab for focus movement, so it never reaches on_key_down: bind it in our context.
+    cx.bind_keys([
+      { keystroke: "tab", action: "sesh_view", context: "Sesh" },
+      { keystroke: "shift-tab", action: "sesh_view", context: "Sesh" },
+    ]);
     if (checking()) return;
+    cx.spawn(async (cx) => {
+      try {
+        const r = await hc(["machine", "ls", "--json"]);
+        for (const m of JSON.parse(r.stdout).machines ?? []) this.mstate[m.name] = m.state;
+      } catch {}
+      cx.notify();
+    });
     cx.spawn(async (cx) => {
       try {
         const r = await exec("zoxide", ["query", "-l"]);
@@ -73,10 +111,63 @@ export default class Sesh extends View {
 
   close() { closeOverlay(props().overlay); }
 
+  get view() { return shared("sesh.view") === "agents" ? "agents" : "spaces"; }
+  setView(v) { if (v !== this.view) { setShared("sesh.view", v); this.reset(); } }
+  toggleView() { this.setView(this.view === "agents" ? "spaces" : "agents"); }
+
+  get machine() { return shared("sesh.machine") ?? null; }
+  onMachine(m) { // m: a machine name or null (this computer)
+    const want = this.machine;
+    return want === null || (want === HERE ? m == null : m === want);
+  }
+  machineLabel() { const m = this.machine; return m === null ? "all machines" : m === HERE ? "this computer" : m; }
+
+  reset() { this.at = 0; this.top = 0; }
+
+  setQuery(v) { this.filter = v; this.input.set_value(v); this.reset(); }
+
+  openPicker() {
+    if (this.picking) return;
+    this.saved = this.filter;
+    this.picking = true;
+    this.setQuery("");
+    const i = this.rows().findIndex((r) => r.value === this.machine);
+    this.at = Math.max(0, i);
+  }
+
+  // r: a machine row to apply, or null to go back unchanged.
+  closePicker(r) {
+    if (!this.picking) return;
+    if (r) setShared("sesh.machine", r.value);
+    this.picking = false;
+    this.setQuery(this.saved);
+  }
+
+  // all machines, this computer, connected machines, then the rest (dimmed, still pickable).
+  machineRows() {
+    const sp = spaces(), ag = agents();
+    const stats = (match) => {
+      const a = ag.filter((x) => match(machineOf(x.address)));
+      return { spaces: sp.filter((x) => match(x.machine)).length, agents: a.length,
+        working: a.filter((x) => x.status === "working").length,
+        blocked: a.filter((x) => x.status === "blocked").length };
+    };
+    const names = machines().map((m) => m.name).filter(Boolean);
+    const up = (n) => (this.mstate[n] ?? (machines().find((m) => m.name === n)?.layout === "ready" ? "connected" : "unreachable")) === "connected";
+    names.sort((a, b) => (up(b) - up(a)) || a.localeCompare(b));
+    return [
+      { kind: "machine", key: "m:all", label: "all machines", value: null, icon: ICON.all, up: true, ...stats(() => true) },
+      { kind: "machine", key: "m:here", label: "this computer", value: HERE, icon: ICON.local, up: true, ...stats((m) => m == null) },
+      ...names.map((n) => ({ kind: "machine", key: `m:${n}`, label: n, value: n, icon: ICON.server, up: up(n),
+        state: this.mstate[n] ?? (up(n) ? "connected" : "unreachable"), ...stats((m) => m === n) })),
+    ];
+  }
+
   tilde(p) { return p && p.startsWith(this.home) ? "~" + p.slice(this.home.length) : p; }
 
   setMode(m, cx) {
-    this.mode = m; this.at = 0; this.top = 0;
+    this.setView("spaces");
+    this.mode = m; this.reset();
     if (m === "find" && !this.found.length) {
       cx.spawn(async (cx) => {
         try {
@@ -89,21 +180,50 @@ export default class Sesh extends View {
     }
   }
 
+  setAgentMode(m) { this.setView("agents"); this.amode = m; this.reset(); }
+
   command(c, cx) {
     const sel = this.rows()[this.at];
-    if (c === "all") this.setMode("all", cx);
+    const agentView = this.view === "agents";
+    if (c === "view") this.toggleView();
+    else if (c === "machine") this.picking ? this.move(1) : this.openPicker();
+    else if (this.picking) return; // view filters and actions wait until a machine is picked
+    else if (c === "all") agentView ? this.setAgentMode("all") : this.setMode("all", cx);
     else if (c === "spaces") this.setMode("space", cx);
     else if (c === "configs") this.setMode("config", cx);
     else if (c === "zoxide") this.setMode("zoxide", cx);
     else if (c === "find") this.setMode("find", cx);
-    else if (c === "kill" && sel?.kind === "space") { this.close(); run("space.close", { id: sel.space.id }); }
-    else if (c === "rename" && sel?.kind === "space") {
+    else if (c === "needs") this.setAgentMode("needs");
+    else if (c === "working") this.setAgentMode("working");
+    else if (c === "idle") this.setAgentMode("idle");
+    else if (c === "kill") this.kill(sel);
+    else if (c === "rename") this.rename(sel);
+    else if (c === "pin" && sel?.kind === "agent") run("terminal.pin", { terminal: sel.address, pinned: !sel.agent?.pinned });
+    else if (c === "down") this.move(-1);
+    else if (c === "up") this.move(1);
+  }
+
+  kill(sel) {
+    if (sel?.kind === "space") { this.close(); run("space.close", { id: sel.space.id }); }
+    else if (sel?.kind === "agent") {
+      this.close();
+      openOverlay({ mod: "confirm", kind: "dialog", width: 380, props: {
+        title: `Kill ${sel.label}?`, detail: `${sel.address} · ${sel.where}. Its sub-agents end too.`,
+        command: { name: "terminal.kill", args: { terminal: sel.address } } } });
+    }
+  }
+
+  rename(sel) {
+    if (sel?.kind === "space") {
       this.close();
       openOverlay({ mod: "prompt", kind: "dialog", width: 380,
         props: { title: "Rename space", value: sel.space.name, command: { name: "space.rename", args: { id: sel.space.id } } } });
+    } else if (sel?.kind === "agent" && sel.agent?.pane) {
+      this.close();
+      openOverlay({ mod: "prompt", kind: "dialog", width: 380,
+        props: { title: "Rename agent pane", value: sel.agent.pane_name ?? "", hint: "Empty: back to the program's title.",
+          command: { name: "pane.rename", args: { pane: sel.agent.pane } } } });
     }
-    else if (c === "down") this.move(-1);
-    else if (c === "up") this.move(1);
   }
 
   move(d) {
@@ -111,18 +231,42 @@ export default class Sesh extends View {
     if (n) this.at = (this.at + d + n) % n;
   }
 
-  rows() {
-    const q = this.filter.toLowerCase().replace(/\s+/g, "");
+  rows(raw = this.filter) {
+    if (this.picking) {
+      const q = raw.toLowerCase().replace(/\s+/g, "");
+      const out = this.machineRows();
+      if (!q) return out;
+      return out.map((r) => ({ ...r, m: fuzzy(r.label, q) })).filter((r) => r.m).sort((a, b) => b.m.score - a.m.score);
+    }
+    // "@air hankoya": words starting with @ filter by machine ("@this"/"@local" = this computer).
+    const words = raw.toLowerCase().split(/\s+/).filter(Boolean);
+    const at = words.filter((w) => w.startsWith("@") && w.length > 1).map((w) => w.slice(1));
+    const q = words.filter((w) => !w.startsWith("@")).join("");
+    let out = this.view === "agents" ? this.agentRows() : this.spaceRows();
+    if (at.length) {
+      const mname = (r) => (r.kind === "agent" ? machineOf(r.address) : r.kind === "space" ? r.space.machine : null) ?? "local this computer";
+      out = out.filter((r) => at.every((w) => fuzzy(mname(r), w)));
+    }
+    if (!q) return out.slice(0, 500);
+    return out.map((r) => {
+      const m = fuzzy(r.label, q) ?? (r.extra && fuzzy(`${r.label} ${r.extra}`, q) ? { score: 0, hits: [] } : null);
+      return { ...r, m };
+    }).filter((r) => r.m).sort((a, b) => b.m.score - a.m.score).slice(0, 500);
+  }
+
+  spaceRows() {
     const want = (k) => this.mode === "all" ? k !== "find" : this.mode === k;
+    const local = this.machine === null || this.machine === HERE; // configs/zoxide/find are this computer's
     const out = [];
     const sp = spaces();
     if (want("space")) {
       // Most recently shown first (recorded by my-spaces); the shown space counts as now.
       const seen = shared("space.visited") ?? {};
       const when = (s) => (s.active ? Infinity : seen[s.id] ?? -1);
-      const ordered = [...sp].sort((a, b) => (when(b) - when(a)) || (a.index - b.index));
-      for (const s of ordered) out.push({ kind: "space", key: `s:${s.id}`, label: s.name, space: s });
+      const ordered = sp.filter((s) => this.onMachine(s.machine)).sort((a, b) => (when(b) - when(a)) || (a.index - b.index));
+      for (const s of ordered) out.push({ kind: "space", key: `s:${s.id}`, label: s.name, extra: s.machine ?? "", space: s });
     }
+    if (!local) return out;
     if (want("config")) {
       for (const c of this.configs) {
         const open = sp.find((s) => s.name === c.name);
@@ -135,34 +279,70 @@ export default class Sesh extends View {
       for (const d of this.zoxide) if (!openDirs.has(d)) out.push({ kind: "zoxide", key: `z:${d}`, label: this.tilde(d), path: d });
     }
     if (want("find")) for (const d of this.found) out.push({ kind: "find", key: `f:${d}`, label: this.tilde(d), path: d });
-    if (!q) return out.slice(0, 500);
-    return out.map((r) => ({ ...r, m: fuzzy(r.label, q) })).filter((r) => r.m)
-      .sort((a, b) => b.m.score - a.m.score).slice(0, 500);
+    return out;
+  }
+
+  // Agents that need you first (blocked, done), then working, then idle; newest change first in each.
+  // Sub-agents (live terminals with a parent but no pane) sit next to their parent, one level in per
+  // generation. The list is drawn bottom-up, so children go before the parent to show above it.
+  agentRows() {
+    const list = agents().filter((a) => this.onMachine(machineOf(a.address)));
+    const known = new Set(agents().map((a) => a.address));
+    const kids = {};
+    for (const t of terminals()) {
+      if (!t.parent || t.state !== "live" || known.has(t.address)) continue;
+      (kids[t.parent] ??= []).push(t);
+    }
+    const keep = (st) => this.amode === "all" || (this.amode === "needs" ? st === "blocked" || st === "done" : st === this.amode);
+    const out = [];
+    const subs = (addr, depth, seen) => {
+      for (const t of kids[addr] ?? []) {
+        if (seen.has(t.address)) continue;
+        seen.add(t.address);
+        subs(t.address, depth + 1, seen);
+        const status = typeof t.status === "string" ? t.status : null;
+        out.push({ kind: "agent", key: `a:${t.address}`, address: t.address, depth, sub: true, status,
+          label: t.name || t.agent || t.address, extra: `${t.agent ?? ""} ${t.where ?? ""}`,
+          where: t.where ?? "", program: t.program, term: t });
+      }
+    };
+    const ordered = list.filter((a) => keep(a.status))
+      .sort((a, b) => (b.pinned - a.pinned) || ((RANK[a.status] ?? 4) - (RANK[b.status] ?? 4)) || (b.seq - a.seq));
+    for (const a of ordered) {
+      subs(a.address, 1, new Set());
+      const label = a.pane_name || a.title || a.program?.name || a.address;
+      out.push({ kind: "agent", key: `a:${a.address}`, address: a.address, depth: 0, status: a.status, agent: a,
+        label, extra: `${a.program?.name ?? ""} ${a.space_name} ${a.tab_name}`,
+        where: `${a.space_name} · ${a.tab_index}`, program: a.program });
+    }
+    return out;
   }
 
   go(r) {
     if (!r) return;
     this.close();
-    if (r.kind === "space") run("space.select", { id: r.space.id });
-    else if (r.kind === "config") {
+    if (r.kind === "agent") return r.agent ? run("agent.focus", { terminal: r.address }) : run("terminal.peek", { terminal: r.address });
+    if (r.kind === "space") return run("space.select", { id: r.space.id });
+    if (r.kind === "config") {
       if (r.open) return run("space.select", { id: r.open.id });
       const path = r.config.path.replace(/^~(?=\/|$)/, this.home);
       const args = { name: r.config.name, folder: path, machine: "" };
       if (r.config.startup_command) args.argv = r.config.startup_command.split(/\s+/);
-      run("space.new", args);
-    } else {
-      exec("zoxide", ["add", r.path]).catch(() => {});
-      run("space.new", { folder: r.path, machine: "" }); // my-spaces then asks for its name
+      return run("space.new", args);
     }
+    exec("zoxide", ["add", r.path]).catch(() => {});
+    run("space.new", { folder: r.path, machine: "" }); // my-spaces then asks for its name
   }
 
   loadPreview(r, cx) {
-    if (!r || r.key in this.preview) return;
+    if (!r || r.kind === "machine" || r.key in this.preview) return;
     this.preview[r.key] = null;
     cx.spawn(async (cx) => {
       let text = "";
       try {
-        if (r.kind === "space") {
+        if (r.kind === "agent") {
+          text = (await hc(["read", r.address, "--lines", "18"])).stdout;
+        } else if (r.kind === "space") {
           const tab = r.space.tabs.find((t) => t.active) ?? r.space.tabs[0];
           const ps = panes().filter((p) => p.tab === tab?.id && p.terminal);
           const p = ps.find((p) => p.focused) ?? ps[0];
@@ -186,12 +366,48 @@ export default class Sesh extends View {
       else segs.push({ h, s: ch });
     });
     return h_flex().flex_1().min_w(0).overflow_hidden().whitespace_nowrap().children(segs.map((g) =>
-      div().flex_none().text_color(g.h ? t.ansi2 : on ? t.foreground : t.muted).when(g.h, (d) => d.font_bold()).child(g.s)));
+      div().flex_none().text_color(g.h ? t.ansi2 : on ? t.foreground : r.sub ? t.dim : t.muted).when(g.h, (d) => d.font_bold()).child(g.s)));
+  }
+
+  machinePreview(t, r) {
+    const line = (a, b, c, dim) => h_flex().gap(10).text_size(11.5).text_color(dim ? t.dim : t.muted)
+      .child(div().w(140).truncate().child(a)).child(div().w(90).whitespace_nowrap().child(b)).child(div().child(c));
+    if (r.value === null) {
+      const rows = this.machineRows().slice(1);
+      const up = rows.filter((m) => m.up), down = rows.filter((m) => !m.up);
+      return v_flex().gap(3)
+        .child(div().text_size(11.5).text_color(t.dim).pb(6).child("no filter: everything on every machine"))
+        .children(up.map((m) => line(m.label, `${m.spaces} spaces`, `${m.agents} agents`)))
+        .when(down.length > 0, (el) => el.child(line(`${down.length} others`, "unreachable", "", true)));
+    }
+    const sp = spaces().filter((s) => (r.value === HERE ? s.machine == null : s.machine === r.value));
+    const ag = agents().filter((a) => (r.value === HERE ? machineOf(a.address) == null : machineOf(a.address) === r.value));
+    const state = r.value === HERE ? "this computer" : r.state ?? "unknown";
+    return v_flex().gap(3).overflow_hidden()
+      .child(div().text_size(11.5).text_color(r.up ? t.ansi2 : t.dim).pb(4).child(`● ${state}`))
+      .child(div().text_size(11).text_color(t.dim).pt(2).child(`spaces · ${sp.length}`))
+      .children(sp.slice(0, 8).map((s) => h_flex().gap(8).text_size(11.5).child(div().w(16).text_color(t.accent).child(ICON.space))
+        .child(div().flex_1().truncate().text_color(t.muted).child(s.name)).child(this.statusTag(t, s.status))))
+      .child(div().text_size(11).text_color(t.dim).pt(6).child(`agents · ${ag.length}`))
+      .children(ag.slice(0, 8).map((a) => h_flex().gap(8).text_size(11.5).child(div().w(16).text_color(t.ansi5).child(ICON.agent))
+        .child(div().flex_1().truncate().text_color(t.muted).child(a.pane_name || a.title || a.address)).child(this.statusTag(t, a.status))));
+  }
+
+  machineMeta(r) {
+    const n = (k, one) => (r[k] ? `${r[k]} ${one}${r[k] > 1 ? "s" : ""}` : null);
+    return [n("spaces", "space"), n("agents", "agent"), r.up ? null : r.state].filter(Boolean).join(" · ");
+  }
+
+  statusTag(t, st, short) {
+    if (!st) return div().flex_none();
+    const text = { blocked: "● needs you", done: "● done", working: "◐ working", idle: "○ idle" }[st] ?? `● ${st}`;
+    return div().flex_none().text_size(11).text_color(t[st] ?? t.dim).child(short ? text.slice(0, 1) : text);
   }
 
   render(cx) {
     const t = theme();
     const mono = "GeistMono Nerd Font";
+    const agentView = this.view === "agents";
     const rows = this.rows();
     const total = rows.length;
     this.at = Math.min(this.at, Math.max(0, total - 1));
@@ -199,63 +415,132 @@ export default class Sesh extends View {
     if (this.at < this.top) this.top = this.at;
     if (this.at >= this.top + visibleN) this.top = this.at - visibleN + 1;
     const sel = rows[this.at];
-    const color = { space: t.accent, config: t.muted, zoxide: t.ansi6, find: t.ansi5 };
+    const color = { space: t.accent, config: t.muted, zoxide: t.ansi6, find: t.ansi5, agent: t.ansi5 };
 
     const row = (r, i) => {
       const on = i === this.at;
       const s = r.space;
-      return h_flex().id(`sh-${r.key}`).h(ROW).flex_none().px(10).gap(10).items_center().cursor_pointer()
+      return h_flex().id(`sh-${r.key}`).h(ROW).flex_none().px(10).gap(9).items_center().cursor_pointer()
         .when(on, (el) => el.bg(t.selected ?? t.hover))
         .hover((el) => el.bg(t.hover))
         .on_click((_e, cx) => { if (on) this.go(r); else { this.at = i; cx.notify(); } })
-        .child(div().w(3).h(ROW - 6).rounded(1).when(on, (d) => d.bg(t.accent)))
-        .child(div().w(16).flex_none().text_color(color[r.kind]).child(ICON[r.kind]))
-        .child(this.label(t, r, on))
-        .when(r.kind === "space", (el) => el
-          .when(Boolean(s.machine), (e) => e.child(div().text_size(11).text_color(t.dim).child(s.machine)))
-          .when(Boolean(s.status), (e) => e.child(div().text_size(11).text_color(t[s.status] ?? t.dim).child(`● ${s.status}`)))
-          .when(s.active, (e) => e.child(div().text_size(11).text_color(t.dim).child("(current)"))))
-        .when(r.kind === "config" && Boolean(r.open), (el) => el.child(div().text_size(11).text_color(t.dim).child("open")));
+        .child(div().w(3).h(ROW - 6).flex_none().rounded(1).when(on, (d) => d.bg(t.accent)))
+        .when(r.kind === "agent", (el) => el
+          .when(r.depth > 0, (e) => e.child(div().w(r.depth * 16 - 4).flex_none().text_right().text_color(t.dim).child("└")))
+          .child(div().w(16).flex_none().flex().justify_center().text_color(t.muted)
+            .child(programIcon(r.program, on ? t.foreground : t.muted) ?? ICON.agent))
+          .child(this.label(t, r, on))
+          .when(Boolean(r.agent?.pinned), (e) => e.child(div().flex_none().text_size(11).text_color(t.accent).child("")))
+          .child(div().flex_none().max_w(150).truncate().text_size(11).text_color(t.dim).child(r.where))
+          .when(Boolean(machineOf(r.address)) && this.machine === null, (e) => e.child(div().flex_none().text_size(11).text_color(t.dim).child(machineOf(r.address))))
+          .child(this.statusTag(t, r.status, r.sub)))
+        .when(r.kind === "machine", (el) => el
+          .child(div().w(16).flex_none().text_color(!r.up ? t.dim : r.value === null ? t.muted : r.value === HERE ? t.accent : t.ansi2).child(r.icon))
+          .child(r.up ? this.label(t, r, on) : this.label(t, { ...r, sub: true }, false))
+          .child(div().flex_none().text_size(11).text_color(t.dim).child(this.machineMeta(r)))
+          .when(r.blocked > 0, (e) => e.child(div().flex_none().text_size(11).text_color(t.blocked).child(`● ${r.blocked}`)))
+          .when(r.working > 0, (e) => e.child(div().flex_none().text_size(11).text_color(t.working).child(`◐ ${r.working}`)))
+          .when(r.value === this.machine, (e) => e.child(div().flex_none().text_size(11).text_color(t.dim).child("(current)"))))
+        .when(r.kind !== "agent" && r.kind !== "machine", (el) => el
+          .child(div().w(16).flex_none().text_color(color[r.kind]).child(ICON[r.kind]))
+          .child(this.label(t, r, on))
+          .when(r.kind === "space", (el) => el
+            .when(Boolean(s.machine) && this.machine === null, (e) => e.child(div().text_size(11).text_color(t.dim).child(s.machine)))
+            .child(this.statusTag(t, s.status))
+            .when(s.active, (e) => e.child(div().text_size(11).text_color(t.dim).child("(current)"))))
+          .when(r.kind === "config" && Boolean(r.open), (el) => el.child(div().text_size(11).text_color(t.dim).child("open"))));
     };
 
-    const header = h_flex().gap(14).px(12).pt(12).pb(6).text_size(12).children(MODES.map(([m, k, name]) =>
-      h_flex().id(`sh-mode-${m}`).gap(4).cursor_pointer().on_click((_e, cx) => { this.setMode(m, cx); cx.notify(); })
-        .child(div().text_color(this.mode === m ? t.ansi3 : t.dim).font_bold().child(k))
-        .child(div().text_color(this.mode === m ? t.foreground : t.dim).when(this.mode === m, (d) => d.underline()).child(name))));
+    const chip = (id, on, text, act) => div().id(id).px(8).cursor_pointer().when(on, (d) => d.bg(t.accent).text_color(t.accent_foreground ?? "#0b1020"))
+      .when(!on, (d) => d.text_color(t.dim).hover((s) => s.text_color(t.foreground))).on_click(act).child(text);
+    const viewChip = h_flex().flex_none().rounded(5).border_1().border_color(t.border).overflow_hidden()
+      .child(chip("sh-v-spaces", !agentView, "spaces", (_e, cx) => { this.setView("spaces"); cx.notify(); }))
+      .child(chip("sh-v-agents", agentView, "agents", (_e, cx) => { this.setView("agents"); cx.notify(); }));
+    const machineChip = h_flex().id("sh-machine").flex_none().gap(5).px(7).rounded(5).border_1().cursor_pointer()
+      .border_color(this.machine === null && !this.picking ? t.border : t.ansi3)
+      .when(this.picking, (d) => d.bg(t.ansi3))
+      .on_click((_e, cx) => { this.picking ? this.closePicker(null) : this.openPicker(); cx.notify(); })
+      .on_mouse_down("right", (_e, cx) => { setShared("sesh.machine", null); this.reset(); cx.notify(); })
+      .child(div().text_color(this.picking ? t.popover : t.ansi3).font_bold().child("^s"))
+      .child(div().text_color(this.picking ? t.popover : this.machine === null ? t.dim : t.foreground)
+        .child(`${ICON.machine} ${this.picking ? "picking machine…" : this.machineLabel()}`));
+
+    const modes = agentView ? AGENT_MODES : SPACE_MODES;
+    const cur = agentView ? this.amode : this.mode;
+    const header = h_flex().gap(12).px(12).pt(6).pb(2).text_size(12).items_center()
+      .child(viewChip)
+      .children(modes.map(([m, k, name]) =>
+        h_flex().id(`sh-mode-${m}`).flex_none().gap(4).cursor_pointer()
+          .on_click((_e, cx) => { agentView ? this.setAgentMode(m) : this.setMode(m, cx); cx.notify(); })
+          .child(div().text_color(cur === m ? t.ansi3 : t.dim).font_bold().child(k))
+          .child(div().text_color(cur === m ? t.foreground : t.dim).when(cur === m, (d) => d.underline()).child(name))))
+      .child(div().flex_1())
+      .child(machineChip);
 
     const prompt = h_flex().h(30).px(12).gap(8).items_center()
       .child(div().text_color(t.ansi3).child("⚡"))
+      .when(this.picking, (el) => el.child(div().text_color(t.ansi3).child("machine ›")))
       .child(Input.new(this.input).flex_1().h_full().text_size(13).text_color(t.foreground))
-      .child(div().text_size(11.5).text_color(t.dim).child(`${total}/${this.countAll()}`));
+      .child(div().text_size(11.5).text_color(t.dim).child(`${total}/${this.rows("").length}`));
+
+    const kbd = (k, text, act, hi) => h_flex().id(`sh-k-${k}`).flex_none().gap(4).items_center().cursor_pointer()
+      .on_click((_e, cx) => { act(); cx.notify(); })
+      .child(div().px(4).rounded(3).border_1().border_color(t.border).bg(t.raised).text_color(t.foreground).child(k))
+      .child(div().text_color(hi ? t.ansi2 : t.dim).child(text));
+    const hints = this.picking ? h_flex().gap(14).px(12).pt(4).pb(7).text_size(11).border_t(1).border_color(t.border)
+      .child(kbd("↵", "use machine", () => this.closePicker(sel), true))
+      .child(kbd("↑↓", "move", () => {}))
+      .child(kbd("^s", "next machine", () => this.move(1)))
+      .child(kbd("esc", "back", () => this.closePicker(null)))
+    : h_flex().gap(14).px(12).pt(4).pb(7).text_size(11).border_t(1).border_color(t.border)
+      .child(kbd("tab", agentView ? "spaces" : "agents", () => this.toggleView(), true))
+      .child(kbd("↵", agentView ? "focus" : "go", () => this.go(sel)))
+      .child(kbd("↑↓", "move", () => {}))
+      .child(kbd("^d", agentView ? "kill" : "close", () => this.kill(sel)))
+      .child(kbd("^r", "rename", () => this.rename(sel)))
+      .when(agentView, (el) => el.child(kbd("^o", sel?.agent?.pinned ? "unpin" : "pin", () => this.command("pin"))))
+      .child(kbd("^s", "machine", () => this.openPicker()))
+      .child(kbd("esc", "quit", () => this.close()));
 
     this.loadPreview(sel, cx);
 
-    const previewTitle = !sel ? "" : sel.kind === "space"
-      ? `${sel.space.name}${sel.space.branch ? "  " + sel.space.branch : ""}`
+    const previewTitle = !sel ? "" : sel.kind === "machine" ? sel.label : sel.kind === "agent"
+      ? `${sel.label} · ${sel.program?.name ?? "agent"} · ${sel.address}`
+      : sel.kind === "space" ? `${sel.space.name}${sel.space.branch ? "  " + sel.space.branch : ""}`
       : sel.kind === "config" ? `${sel.config.name} · ${sel.config.path}` : sel.label;
 
     const preview = v_flex().flex_1().min_w(0).h_full().border_l(1).border_color(t.border).p(12).gap(8).overflow_hidden()
       .child(div().text_size(12).text_color(t.accent).truncate().child(previewTitle))
+      .when(sel?.kind === "machine", (el) => el.child(this.machinePreview(t, sel)))
+      .when(sel?.kind === "agent", (el) => el.child(h_flex().gap(8).text_size(12).text_color(t.muted)
+        .child(div().flex_1().truncate().child(sel.agent ? `${sel.agent.space_name} › ${sel.agent.tab_name}` : `sub-agent · ${sel.where}`))
+        .child(this.statusTag(t, sel.status))))
       .when(sel?.kind === "space", (el) => el.child(v_flex().gap(2).children(sel.space.tabs.map((tb) =>
         h_flex().gap(8).text_size(12)
           .child(div().w(18).text_color(t.dim).child(String(tb.index)))
           .child(div().flex_1().truncate().text_color(tb.active ? t.foreground : t.muted).child(tb.name))
-          .when(Boolean(tb.status), (e) => e.child(div().text_color(t[tb.status] ?? t.dim).child(`● ${tb.status}`)))))))
-      .child(div().flex_1().min_h(0).overflow_hidden().rounded(6).bg(t.background).p(8).text_size(11.5).text_color(t.muted)
+          .child(this.statusTag(t, tb.status))))))
+      .when(sel?.kind !== "machine", (el) => el.child(div().flex_1().min_h(0).overflow_hidden().rounded(6).bg(t.background).p(8).text_size(11.5).text_color(t.muted)
         .child(v_flex().children((this.preview[sel?.key] ?? (sel ? "…" : "")).split("\n").slice(-24).map((l) =>
-          div().whitespace_nowrap().child(l || " ")))));
+          div().whitespace_nowrap().child(l || " "))))));
 
+    const empty = this.picking ? "no machine matches" : agentView ? `no agents${this.machine === null ? "" : " on " + this.machineLabel()}`
+      : this.mode === "find" && !this.found.length ? "searching…" : "no matches";
     const list = v_flex().id("sh-list").flex_1().min_h(0).overflow_hidden().justify_end()
       .on_size_change((size, cx) => { const h = size.height; if (Math.abs(h - (this.listH ?? 0)) > 1) { this.listH = h; cx.notify(); } })
       .on_scroll_wheel((e, cx) => { this.top = Math.max(0, Math.min(total - visibleN, this.top + Math.sign(e.delta.y) * 2)); this.at = Math.min(Math.max(this.at, this.top), this.top + visibleN - 1); cx.notify(); })
       .children(rows.slice(this.top, this.top + visibleN).map((r, k) => row(r, this.top + k)).reverse())
-      .when(!total, (el) => el.child(div().px(12).py(8).text_color(t.dim).text_size(12).child(this.mode === "find" && !this.found.length ? "searching…" : "no matches")));
+      .when(!total, (el) => el.child(div().px(12).py(8).text_color(t.dim).text_size(12).child(empty)));
 
-    return v_flex().id("sesh").track_focus(this.handle).size_full().bg(t.popover).border_1().border_color(t.accent).rounded(10)
+    return v_flex().id("sesh").key_context("Sesh").track_focus(this.handle).size_full().bg(t.popover).border_1().border_color(t.accent).rounded(10)
       .overflow_hidden().font_family(mono).text_size(13).text_color(t.foreground)
+      .on_action("sesh_view", (_e, cx) => { if (!this.picking) { this.toggleView(); cx.notify(); } })
       .on_key_down((e, cx) => {
         const k = e.key, ctrl = e.modifiers.control;
-        if (k === "escape") return this.close();
+        if (k === "escape") {
+          if (this.picking) { this.closePicker(null); cx.stop_propagation(); cx.notify(); return; }
+          return this.close();
+        }
         if (k === "down" || (ctrl && k === "n")) this.move(-1);
         else if (k === "up" || (ctrl && k === "p")) this.move(1);
         else if (k === "pagedown") this.move(-visibleN);
@@ -265,16 +550,11 @@ export default class Sesh extends View {
         cx.notify();
       })
       .child(h_flex().flex_1().min_h(0).pt(8)
-        .child(v_flex().w(440).flex_none().h_full().pb(4).child(list))
+        .child(v_flex().w(470).flex_none().h_full().pb(4).child(list))
         .child(preview))
       .child(div().h(1).mx(12).bg(t.border))
-      .child(header.pt(6).pb(2))
-      .child(prompt.mb(6));
-  }
-
-  countAll() {
-    const f = this.filter; this.filter = "";
-    const n = this.rows().length; this.filter = f;
-    return n;
+      .child(header)
+      .child(prompt)
+      .child(hints);
   }
 }

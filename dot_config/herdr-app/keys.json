@@ -98,6 +98,11 @@
     "ctrl-d": "sesh.kill",
     "ctrl-r": "sesh.rename",
     "ctrl-n": "sesh.down",
-    "ctrl-p": "sesh.up"
+    "ctrl-p": "sesh.up",
+    "ctrl-b": "sesh.needs",
+    "ctrl-w": "sesh.working",
+    "ctrl-e": "sesh.idle",
+    "ctrl-o": "sesh.pin",
+    "ctrl-s": "sesh.machine"
   }
 }
