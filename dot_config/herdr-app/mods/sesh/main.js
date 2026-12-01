@@ -49,6 +49,18 @@ function parseSeshToml(text) {
 // "vps/t7" -> "vps"; "t7" -> null (this computer).
 const machineOf = (address) => (address?.includes("/") ? address.split("/")[0] : null);
 
+// One colour per machine, the same everywhere in sesh. Okabe-Ito palette: stays distinguishable
+// with protanopia (and deuteranopia). This computer is sky blue; the others take the rest in name
+// order, so a machine keeps its colour as long as the set of machines is unchanged.
+const LOCAL_COLOR = "#56B4E9";
+const MACHINE_COLORS = ["#E69F00", "#009E73", "#CC79A7", "#F0E442", "#0072B2", "#D55E00", "#BBBBBB"];
+function machineColor(t, name) {
+  if (!name || name === HERE) return LOCAL_COLOR;
+  const names = machines().map((m) => m.name).filter(Boolean).sort();
+  const i = Math.max(0, names.indexOf(name));
+  return MACHINE_COLORS[i % MACHINE_COLORS.length];
+}
+
 function programIcon(p, color) {
   if (!p?.icon) return null;
   return p.tint ? svg(p.icon).size(13).flex_none().text_color(color) : image(p.icon).w(13).h(13).flex_none();
@@ -377,7 +389,7 @@ export default class Sesh extends View {
       const up = rows.filter((m) => m.up), down = rows.filter((m) => !m.up);
       return v_flex().gap(3)
         .child(div().text_size(11.5).text_color(t.dim).pb(6).child("no filter: everything on every machine"))
-        .children(up.map((m) => line(m.label, `${m.spaces} spaces`, `${m.agents} agents`)))
+        .children(up.map((m) => line(div().text_color(machineColor(t, m.value)).child(`${m.icon} ${m.label}`), `${m.spaces} spaces`, `${m.agents} agents`)))
         .when(down.length > 0, (el) => el.child(line(`${down.length} others`, "unreachable", "", true)));
     }
     const sp = spaces().filter((s) => (r.value === HERE ? s.machine == null : s.machine === r.value));
@@ -385,6 +397,7 @@ export default class Sesh extends View {
     const state = r.value === HERE ? "this computer" : r.state ?? "unknown";
     return v_flex().gap(3).overflow_hidden()
       .child(div().text_size(11.5).text_color(r.up ? t.ansi2 : t.dim).pb(4).child(`● ${state}`))
+      .child(div().h(2).w(60).rounded(1).bg(machineColor(t, r.value)))
       .child(div().text_size(11).text_color(t.dim).pt(2).child(`spaces · ${sp.length}`))
       .children(sp.slice(0, 8).map((s) => h_flex().gap(8).text_size(11.5).child(div().w(16).text_color(t.accent).child(ICON.space))
         .child(div().flex_1().truncate().text_color(t.muted).child(s.name)).child(this.statusTag(t, s.status))))
@@ -432,20 +445,21 @@ export default class Sesh extends View {
           .child(this.label(t, r, on))
           .when(Boolean(r.agent?.pinned), (e) => e.child(div().flex_none().text_size(11).text_color(t.accent).child("")))
           .child(div().flex_none().max_w(150).truncate().text_size(11).text_color(t.dim).child(r.where))
-          .when(Boolean(machineOf(r.address)) && this.machine === null, (e) => e.child(div().flex_none().text_size(11).text_color(t.dim).child(machineOf(r.address))))
+          .when(Boolean(machineOf(r.address)) && this.machine === null, (e) => e.child(div().flex_none().text_size(11).text_color(machineColor(t, machineOf(r.address))).child(`${ICON.server} ${machineOf(r.address)}`)))
           .child(this.statusTag(t, r.status, r.sub)))
         .when(r.kind === "machine", (el) => el
-          .child(div().w(16).flex_none().text_color(!r.up ? t.dim : r.value === null ? t.muted : r.value === HERE ? t.accent : t.ansi2).child(r.icon))
+          .child(div().w(16).flex_none().text_color(r.value === null ? t.muted : machineColor(t, r.value)).when(!r.up, (d) => d.opacity(0.55)).child(r.icon))
           .child(r.up ? this.label(t, r, on) : this.label(t, { ...r, sub: true }, false))
           .child(div().flex_none().text_size(11).text_color(t.dim).child(this.machineMeta(r)))
           .when(r.blocked > 0, (e) => e.child(div().flex_none().text_size(11).text_color(t.blocked).child(`● ${r.blocked}`)))
           .when(r.working > 0, (e) => e.child(div().flex_none().text_size(11).text_color(t.working).child(`◐ ${r.working}`)))
           .when(r.value === this.machine, (e) => e.child(div().flex_none().text_size(11).text_color(t.dim).child("(current)"))))
         .when(r.kind !== "agent" && r.kind !== "machine", (el) => el
+          .child(div().w(14).flex_none().text_color(machineColor(t, s?.machine ?? null)).child(s?.machine ? ICON.server : ICON.local))
           .child(div().w(16).flex_none().text_color(color[r.kind]).child(ICON[r.kind]))
           .child(this.label(t, r, on))
           .when(r.kind === "space", (el) => el
-            .when(Boolean(s.machine) && this.machine === null, (e) => e.child(div().text_size(11).text_color(t.dim).child(s.machine)))
+            .when(Boolean(s.machine) && this.machine === null, (e) => e.child(div().flex_none().text_size(11).text_color(machineColor(t, s.machine)).child(`${ICON.server} ${s.machine}`)))
             .child(this.statusTag(t, s.status))
             .when(s.active, (e) => e.child(div().text_size(11).text_color(t.dim).child("(current)"))))
           .when(r.kind === "config" && Boolean(r.open), (el) => el.child(div().text_size(11).text_color(t.dim).child("open"))));
@@ -457,12 +471,12 @@ export default class Sesh extends View {
       .child(chip("sh-v-spaces", !agentView, "spaces", (_e, cx) => { this.setView("spaces"); cx.notify(); }))
       .child(chip("sh-v-agents", agentView, "agents", (_e, cx) => { this.setView("agents"); cx.notify(); }));
     const machineChip = h_flex().id("sh-machine").flex_none().gap(5).px(7).rounded(5).border_1().cursor_pointer()
-      .border_color(this.machine === null && !this.picking ? t.border : t.ansi3)
+      .border_color(this.picking ? t.ansi3 : this.machine === null ? t.border : machineColor(t, this.machine))
       .when(this.picking, (d) => d.bg(t.ansi3))
       .on_click((_e, cx) => { this.picking ? this.closePicker(null) : this.openPicker(); cx.notify(); })
       .on_mouse_down("right", (_e, cx) => { setShared("sesh.machine", null); this.reset(); cx.notify(); })
       .child(div().text_color(this.picking ? t.popover : t.ansi3).font_bold().child("^s"))
-      .child(div().text_color(this.picking ? t.popover : this.machine === null ? t.dim : t.foreground)
+      .child(div().text_color(this.picking ? t.popover : this.machine === null ? t.dim : machineColor(t, this.machine))
         .child(`${ICON.machine} ${this.picking ? "picking machine…" : this.machineLabel()}`));
 
     const modes = agentView ? AGENT_MODES : SPACE_MODES;
