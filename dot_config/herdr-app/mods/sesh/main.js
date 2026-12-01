@@ -459,7 +459,7 @@ export default class Sesh extends View {
           .child(div().w(16).flex_none().text_color(color[r.kind]).child(ICON[r.kind]))
           .child(this.label(t, r, on))
           .when(r.kind === "space", (el) => el
-            .when(Boolean(s.machine) && this.machine === null, (e) => e.child(div().flex_none().text_size(11).text_color(machineColor(t, s.machine)).child(`${ICON.server} ${s.machine}`)))
+            .when(Boolean(s.machine) && this.machine === null, (e) => e.child(div().flex_none().text_size(11).text_color(machineColor(t, s.machine)).child(s.machine)))
             .child(this.statusTag(t, s.status))
             .when(s.active, (e) => e.child(div().text_size(11).text_color(t.dim).child("(current)"))))
           .when(r.kind === "config" && Boolean(r.open), (el) => el.child(div().text_size(11).text_color(t.dim).child("open"))));
