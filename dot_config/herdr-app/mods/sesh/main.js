@@ -8,17 +8,18 @@
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { spaces, panes, agents, terminals, machines, run, hc, exec, home, theme, props, closeOverlay, openOverlay,
-  nextCommand, readTextFile, checking, shared, setShared } from "herdr";
+  nextCommand, readTextFile, appHome, checking, shared, setShared } from "herdr";
 
-const ICON = { all: "󰍹", local: "", server: "󰒋", space: "", config: "", zoxide: "", find: "", agent: "", machine: "" };
+const ICON = { all: "󰍹", local: "", server: "󰒋", space: "", config: "", zoxide: "", find: "", recent: "", agent: "", machine: "" };
 const SPACE_MODES = [
   ["all", "^a", "all"], ["space", "^t", "spaces"], ["config", "^g", "configs"],
-  ["zoxide", "^x", "zoxide"], ["find", "^f", "find"],
+  ["zoxide", "^x", "zoxide"], ["find", "^f", "find"], ["recent", "^r", "recent"],
 ];
 const AGENT_MODES = [["all", "^a", "all"], ["needs", "^b", "needs you"], ["working", "^w", "working"], ["idle", "^e", "idle"]];
 const RANK = { blocked: 0, done: 1, working: 2, idle: 3 };
 const ROW = 24;
-const HERE = "@here"; // machine filter value for this computer (null = every machine)
+const HERE = "@here";
+const FOLDERS = "@folders"; // group key for this computer's sesh configs, zoxide and found folders // machine filter value for this computer (null = every machine)
 
 // fzf-ish: subsequence match, bonus for runs and word starts. Returns null or {score, hits}.
 function fuzzy(text, q) {
@@ -55,6 +56,7 @@ const machineOf = (address) => (address?.includes("/") ? address.split("/")[0] :
 const LOCAL_COLOR = "#56B4E9";
 const MACHINE_COLORS = ["#E69F00", "#009E73", "#CC79A7", "#F0E442", "#0072B2", "#D55E00", "#BBBBBB"];
 function machineColor(t, name) {
+  if (name === FOLDERS) return t.muted;
   if (!name || name === HERE) return LOCAL_COLOR;
   const names = machines().map((m) => m.name).filter(Boolean).sort();
   const i = Math.max(0, names.indexOf(name));
@@ -69,8 +71,10 @@ function programIcon(p, color) {
 export default class Sesh extends View {
   init(_props, cx) {
     this.home = home();
-    this.mode = "all";   // spaces view filter
-    this.amode = "all";  // agents view filter
+    // The last filter used in each view, kept in shared "sesh.mode" / "sesh.amode".
+    const sm = shared("sesh.mode"), am = shared("sesh.amode");
+    this.mode = SPACE_MODES.some(([m]) => m === sm) ? sm : "all";   // spaces view filter
+    this.amode = AGENT_MODES.some(([m]) => m === am) ? am : "all";  // agents view filter
     this.filter = "";
     this.at = 0;
     this.top = 0;
@@ -104,6 +108,7 @@ export default class Sesh extends View {
       { keystroke: "shift-tab", action: "sesh_view", context: "Sesh" },
     ]);
     if (checking()) return;
+    this.loadFind(cx); // the remembered filter may be find
     cx.spawn(async (cx) => {
       try {
         const r = await hc(["machine", "ls", "--json"]);
@@ -183,19 +188,26 @@ export default class Sesh extends View {
   setMode(m, cx) {
     this.setView("spaces");
     this.mode = m; this.reset();
-    if (m === "find" && !this.found.length) {
+    setShared("sesh.mode", m);
+    this.loadFind(cx);
+  }
+
+  loadFind(cx) {
+    if (this.mode === "find" && !this.found.length && !this.finding) {
+      this.finding = true;
       cx.spawn(async (cx) => {
         try {
           const r = await exec("find", [this.home, "-maxdepth", "3", "-type", "d",
             "-not", "-path", "*/.*", "-not", "-path", "*/node_modules*", "-not", "-path", "*/Library*"], { timeout: 8000 });
           this.found = r.stdout.split("\n").filter(Boolean).slice(0, 4000);
         } catch {}
+        this.finding = false;
         cx.notify();
       });
     }
   }
 
-  setAgentMode(m) { this.setView("agents"); this.amode = m; this.reset(); }
+  setAgentMode(m) { this.setView("agents"); this.amode = m; this.reset(); setShared("sesh.amode", m); }
 
   command(c, cx) {
     const sel = this.rows()[this.at];
@@ -211,6 +223,7 @@ export default class Sesh extends View {
     else if (c === "configs") this.setMode("config", cx);
     else if (c === "zoxide") this.setMode("zoxide", cx);
     else if (c === "find") this.setMode("find", cx);
+    else if (c === "recent") this.setMode("recent", cx);
     else if (c === "needs") this.setAgentMode("needs");
     else if (c === "working") this.setAgentMode("working");
     else if (c === "idle") this.setAgentMode("idle");
@@ -229,26 +242,15 @@ export default class Sesh extends View {
     else if (c === "up") this.move(1);
   }
 
-  // Machine groups: connected machines start open, unreachable ones collapsed. Folding a connected
-  // machine is kept in shared "sesh.folded"; opening an unreachable one lasts while sesh is open.
-  isFolded(m) {
-    return m.up ? Boolean((shared("sesh.folded") ?? {})[m.value]) : !(this.opened ??= new Set()).has(m.value);
-  }
-  setFolded(m, folded) {
-    if (m.up) {
-      const f = { ...(shared("sesh.folded") ?? {}) };
-      if (folded) f[m.value] = true; else delete f[m.value];
-      setShared("sesh.folded", f);
-    } else {
-      this.opened ??= new Set();
-      folded ? this.opened.delete(m.value) : this.opened.add(m.value);
-    }
-  }
+  // Machine groups: every machine starts open each time sesh opens, so all machines' spaces show
+  // together. ^h / a header click folds one only until sesh closes; ^l / Enter opens it again.
+  isFolded(m) { return (this.closed ??= new Set()).has(m.value); }
+  setFolded(m, folded) { this.closed ??= new Set(); folded ? this.closed.add(m.value) : this.closed.delete(m.value); }
   // sel: a header or a row; fold its machine (true) or open it (false), keeping the selection on it.
   fold(sel, folded) {
     if (!sel || this.picking) return;
     const value = sel.kind === "head" ? sel.value : sel.mkey;
-    const m = this.machineRows().find((x) => x.value === value);
+    const m = value === FOLDERS ? this.foldersHead() : this.machineRows().find((x) => x.value === value);
     if (!m || this.isFolded(m) === folded) return;
     this.setFolded(m, folded);
     const rows = this.rows();
@@ -256,7 +258,7 @@ export default class Sesh extends View {
       : rows.findIndex((r) => r.mkey === value);
     this.at = Math.max(0, i);
   }
-  selectable(r) { return r && (r.kind !== "head" || r.folded); }
+  selectable(r) { return r && (r.kind !== "head" || r.folded || !r.count); }
 
   // Marked rows that still exist, in this view (spaces or agents), from the unfiltered list.
   marks() {
@@ -390,10 +392,20 @@ export default class Sesh extends View {
       let list = by[m.value] ?? [];
       if (q) list = list.map((r) => ({ ...r, m: fuzzy(r.label, q) ?? (r.extra && fuzzy(`${r.label} ${r.extra}`, q) ? { score: 0, hits: [] } : null) }))
         .filter((r) => r.m).sort((a, b) => b.m.score - a.m.score);
-      if (!list.length && (q || m.up)) continue;
+      const folderView = this.view === "spaces" && this.mode !== "all" && this.mode !== "space";
+      if (!list.length && (q || m.up || folderView)) continue;
       const folded = !q && this.isFolded(m);
       if (!folded) out.push(...list.slice(0, 400));
       out.push({ ...m, kind: "head", key: `h:${m.value}`, folded, count: list.length });
+    }
+    // This computer's folders (configs, zoxide, find) get their own group above every machine, so a
+    // long folder list never pushes other machines' spaces out of view.
+    let dirs = by[FOLDERS] ?? [];
+    if (q) dirs = dirs.map((r) => ({ ...r, m: fuzzy(r.label, q) ?? (r.extra && fuzzy(`${r.label} ${r.extra}`, q) ? { score: 0, hits: [] } : null) })).filter((r) => r.m).sort((a, b) => b.m.score - a.m.score);
+    if (dirs.length) {
+      const m = this.foldersHead(), folded = !q && this.isFolded(m);
+      if (!folded) out.push(...dirs.slice(0, 400));
+      out.push({ ...m, kind: "head", key: `h:${FOLDERS}`, folded, count: dirs.length });
     }
     return out;
   }
@@ -410,19 +422,26 @@ export default class Sesh extends View {
       const ordered = sp.filter((s) => this.onMachine(s.machine)).sort((a, b) => (when(b) - when(a)) || (a.index - b.index));
       for (const s of ordered) out.push({ kind: "space", key: `s:${s.id}`, label: s.name, extra: s.machine ?? "", space: s, mkey: s.machine ?? HERE });
     }
+    if (this.mode === "recent") {
+      const seen = shared("space.visited") ?? {};
+      const when = (s) => (s.active ? Infinity : seen[s.id] ?? -1);
+      const ordered = sp.filter((s) => this.onMachine(s.machine)).sort((a, b) => (when(b) - when(a)) || (a.index - b.index));
+      for (const s of ordered) out.push({ kind: "space", key: `s:${s.id}`, label: s.name, extra: s.machine ?? "", space: s, mkey: FOLDERS, recent: true });
+      return out;
+    }
     if (!local) return out;
     if (want("config")) {
       for (const c of this.configs) {
         const open = sp.find((s) => s.name === c.name);
         if (this.mode === "all" && open) continue; // already listed as a space
-        out.push({ kind: "config", key: `c:${c.name}`, label: c.name, config: c, open, mkey: HERE });
+        out.push({ kind: "config", key: `c:${c.name}`, label: c.name, config: c, open, mkey: FOLDERS });
       }
     }
     const openDirs = new Set([...sp.map((s) => s.folder), ...panes().map((p) => p.cwd)].filter(Boolean));
     if (want("zoxide")) {
-      for (const d of this.zoxide) if (!openDirs.has(d)) out.push({ kind: "zoxide", key: `z:${d}`, label: this.tilde(d), path: d, mkey: HERE });
+      for (const d of this.zoxide) if (!openDirs.has(d)) out.push({ kind: "zoxide", key: `z:${d}`, label: this.tilde(d), path: d, mkey: FOLDERS });
     }
-    if (want("find")) for (const d of this.found) out.push({ kind: "find", key: `f:${d}`, label: this.tilde(d), path: d, mkey: HERE });
+    if (want("find")) for (const d of this.found) out.push({ kind: "find", key: `f:${d}`, label: this.tilde(d), path: d, mkey: FOLDERS });
     return out;
   }
 
@@ -532,6 +551,8 @@ export default class Sesh extends View {
   }
 
   machinePreview(t, r) {
+    if (r.value === FOLDERS && this.mode === "recent") return div().text_size(11.5).text_color(t.dim).child("Open spaces on every machine, the one you used last nearest the prompt. Enter goes to it.");
+    if (r.value === FOLDERS) return div().text_size(11.5).text_color(t.dim).child("sesh configs, zoxide and found folders on this computer. Enter on one opens it as a new space.");
     const line = (a, b, c, dim) => h_flex().gap(10).text_size(11.5).text_color(dim ? t.dim : t.muted)
       .child(div().w(140).truncate().child(a)).child(div().w(90).whitespace_nowrap().child(b)).child(div().child(c));
     if (r.value === null) {
@@ -556,7 +577,9 @@ export default class Sesh extends View {
         .child(div().flex_1().truncate().text_color(t.muted).child(a.pane_name || a.title || a.address)).child(this.statusTag(t, a.status))));
   }
 
+  foldersHead() { return { kind: "machine", key: "m:folders", label: this.mode === "recent" ? "recently opened" : "folders", value: FOLDERS, icon: this.mode === "recent" ? ICON.recent : ICON.zoxide, up: true }; }
   machineMeta(r) {
+    if (r.value === FOLDERS) return this.mode === "recent" ? `${r.count ?? 0} open spaces, last used first` : `${r.count ?? 0} on this computer`;
     const n = (k, one) => (r[k] ? `${r[k]} ${one}${r[k] > 1 ? "s" : ""}` : null);
     return [n("spaces", "space"), n("agents", "agent"), r.up ? null : r.state].filter(Boolean).join(" · ");
   }
@@ -582,7 +605,7 @@ export default class Sesh extends View {
     if (this.at < this.top) this.top = this.at;
     if (this.at >= this.top + visibleN) this.top = this.at - visibleN + 1;
     const sel = rows[this.at];
-    const color = { space: t.accent, config: t.muted, zoxide: t.ansi6, find: t.ansi5, agent: t.ansi5 };
+    const color = { space: t.accent, config: t.muted, recent: t.ansi4, zoxide: t.ansi6, find: t.ansi5, agent: t.ansi5 };
 
     const head = (r, i) => {
       const on = i === this.at;
@@ -634,6 +657,7 @@ export default class Sesh extends View {
           .child(div().w(16).flex_none().text_color(color[r.kind]).child(ICON[r.kind]))
           .child(this.label(t, r, on))
           .when(r.kind === "space", (el) => el
+            .when(Boolean(r.recent && s.machine), (e) => e.child(div().flex_none().text_size(11).text_color(machineColor(t, s.machine)).child(`${ICON.server} ${s.machine}`)))
             .child(this.statusTag(t, s.status))
             .when(s.active, (e) => e.child(div().text_size(11).text_color(t.dim).child("(current)"))))
           .when(r.kind === "config" && Boolean(r.open), (el) => el.child(div().text_size(11).text_color(t.dim).child("open"))));
@@ -687,7 +711,7 @@ export default class Sesh extends View {
       .child(kbd("^h ^l", "fold / open", () => this.fold(sel, !(sel?.kind === "head" && sel.folded)), true))
       .child(kbd("^v", "mark", () => this.mark(sel)))
       .child(kbd("^d", (agentView ? "kill" : "close") + (this.marks().length ? ` ${this.marks().length}` : ""), () => (this.marks().length ? this.killMarked() : this.kill(sel)), this.marks().length > 0))
-      .child(kbd("^r", "rename", () => this.rename(sel)))
+      .child(kbd("^R", "rename", () => this.rename(sel)))
       .when(agentView, (el) => el.child(kbd("^o", sel?.agent?.pinned ? "unpin" : "pin", () => this.command("pin"))))
       .child(kbd("^s", "machine", () => this.openPicker()))
       .child(kbd("esc", "quit", () => this.close()));
