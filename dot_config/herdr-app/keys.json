@@ -84,6 +84,7 @@
     "cmd-backspace": "send:\u0015"
   },
   "layout:asgard": {
+    "cmd-j": "asgard-tabs.jump",
     "ctrl-h": "personal-navigation.h",
     "ctrl-j": "personal-navigation.j",
     "ctrl-k": "personal-navigation.k",
