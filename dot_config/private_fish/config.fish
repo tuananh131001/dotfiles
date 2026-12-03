@@ -40,7 +40,7 @@ alias ssh_teamlike_1_prod='ssh -i ~/.ssh/teamlike_aws_ec2 -o ProxyCommand="aws s
 alias deep50='mpv https://www.youtube.com/watch?v=YdEk_oLsIec'
 alias deep25='mpv https://www.youtube.com/watch?v=l15BFT7RTEk'
 alias ae-update='git -C ~/.local/share/agent-expert pull --ff-only; and claude plugin marketplace update agent-expert; and claude plugin update agent-expert@agent-expert'
-alias ab-update='mise exec node@24.4.0 -- npm install -g agent-browser@latest; and mise exec node@24.4.0 -- agent-browser install'
+alias ab-update='agent-browser upgrade; and agent-browser install'
 
 # pnpm
 set -gx PNPM_HOME "/Users/anh.nt/Library/pnpm"
