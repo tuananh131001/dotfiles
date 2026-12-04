@@ -1,3 +1,8 @@
+{{- $state := joinPath .chezmoi.homeDir ".agent-browser" "sessions" "github-default.json" -}}
+{{- if stat $state -}}
 {
-  "state": "~/.config/agent-browser/github-state.json"
+  "state": {{ $state | toJson }}
 }
+{{ else -}}
+{}
+{{ end -}}
