@@ -1,6 +1,6 @@
 // sesh-style picker (https://github.com/joshmedeski/sesh), opened by Ctrl+A o (Ctrl+A A: agents).
-// Two views, flipped with Tab: spaces (Herdr spaces = sesh's tmux sessions, sessions from
-// ~/.config/sesh/sesh.toml, zoxide folders) and agents (every agent, sub-agents under their
+// Two views, flipped with Tab: spaces (Herdr spaces = sesh's tmux sessions) and
+// agents (every agent, sub-agents under their
 // parent). ^s narrows either view to one machine. fzf's default layout: list grows up from the
 // ⚡ prompt, preview on the right. View and machine are kept in shared "sesh.view" / "sesh.machine".
 // Ctrl keys come through keys.json "mod:sesh" (Ctrl+A is the global prefix otherwise).
@@ -8,18 +8,17 @@
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { spaces, panes, agents, terminals, machines, run, hc, exec, home, theme, props, closeOverlay, openOverlay,
-  nextCommand, readTextFile, appHome, checking, shared, setShared } from "herdr";
+  nextCommand, appHome, checking, shared, setShared, notify } from "herdr";
 
-const ICON = { all: "󰍹", local: "", server: "󰒋", space: "", config: "", zoxide: "", find: "", recent: "", agent: "", machine: "" };
+const ICON = { all: "󰍹", local: "", server: "󰒋", space: "", recent: "", agent: "", machine: "" };
 const SPACE_MODES = [
-  ["all", "^a", "all"], ["space", "^t", "spaces"], ["config", "^g", "configs"],
-  ["zoxide", "^x", "zoxide"], ["find", "^f", "find"], ["recent", "^r", "recent"],
+  ["all", "^a", "all"], ["space", "^t", "spaces"], ["recent", "^r", "recent"],
 ];
 const AGENT_MODES = [["all", "^a", "all"], ["needs", "^b", "needs you"], ["working", "^w", "working"], ["idle", "^e", "idle"]];
 const RANK = { blocked: 0, done: 1, working: 2, idle: 3 };
 const ROW = 24;
 const HERE = "@here";
-const FOLDERS = "@folders"; // group key for this computer's sesh configs, zoxide and found folders // machine filter value for this computer (null = every machine)
+const FOLDERS = "@folders"; // group key for the recent view's list (every machine's spaces, last used first)
 
 // fzf-ish: subsequence match, bonus for runs and word starts. Returns null or {score, hits}.
 function fuzzy(text, q) {
@@ -34,21 +33,38 @@ function fuzzy(text, q) {
   return j === q.length ? { score: score - s.length * 0.01, hits } : null;
 }
 
-function parseSeshToml(text) {
-  const out = [];
-  let cur = null;
-  for (const raw of text.split("\n")) {
-    const line = raw.replace(/#.*$/, "").trim();
-    if (line === "[[session]]") { cur = {}; out.push(cur); continue; }
-    if (line.startsWith("[")) { cur = null; continue; }
-    const m = cur && line.match(/^(\w+)\s*=\s*"(.*)"$/);
-    if (m) cur[m[1]] = m[2];
-  }
-  return out.filter((s) => s.name && s.path);
-}
-
 // "vps/t7" -> "vps"; "t7" -> null (this computer).
 const machineOf = (address) => (address?.includes("/") ? address.split("/")[0] : null);
+
+// The day a space was last shown (shared "space.visited", recorded by my-spaces), as a bucket:
+// today, yesterday, each earlier day of this week (Mon start), last week, older, never.
+// order: 0 = newest. Returns {key, label, order}.
+const DAY_MS = 86400000;
+// The mod engine ignores toLocaleDateString options, so dates are formatted by hand.
+const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+function dayBucket(ms, now = new Date()) {
+  if (!ms) return { key: "never", label: "Never opened", order: 1e9 };
+  const t = new Date(ms);
+  const start = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  const diff = Math.round((start(now) - start(t)) / DAY_MS);
+  const weekday = (now.getDay() + 6) % 7; // days since Monday
+  if (diff <= 0) return { key: "today", label: "Today", order: 0 };
+  if (diff === 1) return { key: "yday", label: "Yesterday", order: 1 };
+  if (diff <= weekday) {
+    const label = `${WEEKDAYS[t.getDay()]} ${t.getDate()}`;
+    return { key: `d${diff}`, label, order: diff };
+  }
+  if (diff <= weekday + 7) return { key: "lastweek", label: "Last week", order: 100 };
+  return { key: "older", label: "Older", order: 101 };
+}
+// Time shown on a space row: HH:MM this week, "30 Nov" before.
+function visitTime(ms, bucketKey) {
+  if (!ms) return "";
+  const t = new Date(ms);
+  if (bucketKey === "lastweek" || bucketKey === "older") return `${t.getDate()} ${MONTHS[t.getMonth()]}`;
+  return `${String(t.getHours()).padStart(2, "0")}:${String(t.getMinutes()).padStart(2, "0")}`;
+}
 
 // One colour per machine, the same everywhere in sesh. Okabe-Ito palette: stays distinguishable
 // with protanopia (and deuteranopia). This computer is sky blue; the others take the rest in name
@@ -78,25 +94,28 @@ export default class Sesh extends View {
     this.filter = "";
     this.at = 0;
     this.top = 0;
-    this.zoxide = [];
-    this.configs = [];
-    this.found = [];
     this.preview = {};
     this.marked = new Set(); // row keys marked with Ctrl+V / ⌘-click / Shift-click (spaces "s:", agents "a:")
     this.anchor = null;      // where a Shift-click range starts
     this.input = InputState.new({ placeholder: "" });
     this.picking = false; // ^s: the list shows machines; Enter applies one, Esc goes back
     this.saved = "";      // the view's query while picking
-    this.mstate = {};     // machine name -> hc state ("connected", "unreachable", ...)
+    this.mstate = {};     // machine name -> hc state ("connected", "needs_login", "unreachable", ...)
+    this.minfo = {};      // machine name -> its `hc machine ls` record (host, why, ...)
+    this.login = null;    // a running `hc machine login`: see startLogin()
+    this.pw = InputState.new({ placeholder: "" });
+    this.pw.set_masked(true);
+    this.pw.on("submit", (_e, cx) => { this.sendPassword(); cx.notify(); });
     this.input.on("change", (_e, cx) => {
       const v = this.input.value();
-      if (v === this.filter) return;
+      if (v === this.filter || this.login) return;
       this.filter = v; this.reset(); cx.notify();
     });
     this.input.on("submit", (_e, cx) => {
       const r = this.rows()[this.at];
-      if (this.pending) this.confirmPending(true);
-      else this.picking ? this.closePicker(r) : this.go(r, cx);
+      if (this.login) this.loginEnter(cx);
+      else if (this.pending) this.confirmPending(true);
+      else this.picking ? this.closePicker(r, cx) : this.go(r, cx);
       cx.notify();
     });
     this.input.focus();
@@ -108,20 +127,8 @@ export default class Sesh extends View {
       { keystroke: "shift-tab", action: "sesh_view", context: "Sesh" },
     ]);
     if (checking()) return;
-    this.loadFind(cx); // the remembered filter may be find
     cx.spawn(async (cx) => {
-      try {
-        const r = await hc(["machine", "ls", "--json"]);
-        for (const m of JSON.parse(r.stdout).machines ?? []) this.mstate[m.name] = m.state;
-      } catch {}
-      cx.notify();
-    });
-    cx.spawn(async (cx) => {
-      try {
-        const r = await exec("zoxide", ["query", "-l"]);
-        this.zoxide = r.stdout.split("\n").filter(Boolean);
-      } catch {}
-      try { this.configs = parseSeshToml((await readTextFile(`${this.home}/.config/sesh/sesh.toml`)) ?? ""); } catch {}
+      await this.loadMachines();
       cx.notify();
     });
     cx.spawn(async (cx) => {
@@ -129,7 +136,138 @@ export default class Sesh extends View {
     });
   }
 
-  close() { closeOverlay(props().overlay); }
+  close() { this.stopLogin(); closeOverlay(props().overlay); }
+
+  // `hc machine ls`: read each time sesh opens, and while a login runs.
+  async loadMachines() {
+    try {
+      const r = await hc(["machine", "ls", "--json"]);
+      for (const m of JSON.parse(r.stdout).machines ?? []) { this.mstate[m.name] = m.state; this.minfo[m.name] = m; }
+    } catch {}
+  }
+
+  // Enter on a "needs login" machine: run `hc machine login <name>` in a hidden core terminal (no
+  // herdr labels, so it never shows as a tab) and watch its screen. A Tailscale link opens in the
+  // browser; a password / passphrase / code prompt shows a masked field here, sent with `hc send`.
+  // phase: starting | link | password | checking | other | failed.
+  startLogin(name, cx) {
+    this.stopLogin();
+    const login = this.login = { machine: name, phase: "starting", address: null, lines: "", url: null,
+      opened: false, prompts: 0, sentAt: 0, prompt: null, error: null };
+    this.handle.focus();
+    cx.spawn(async (cx) => {
+      try {
+        const r = await hc(["run", "--bg", "--json", "--no-parent", "--no-notify", "--label", `sesh.login=${name}`,
+          "--", "hc", "machine", "login", name]);
+        login.address = JSON.parse(r.stdout).address;
+        if (!login.address) throw new Error(r.stderr || r.stdout || "hc run gave no terminal");
+      } catch (e) {
+        login.phase = "failed"; login.error = String(e?.message ?? e); cx.notify(); return;
+      }
+      if (this.login !== login) return this.dropTerminal(login.address, true); // cancelled meanwhile
+      cx.notify();
+      for (let n = 1; this.login === login; n++) {
+        await cx.sleep(350);
+        if (this.login !== login) return;
+        let text = "", info = null;
+        try {
+          text = (await hc(["read", login.address, "--lines", "40"])).stdout;
+          info = JSON.parse((await hc(["get", login.address, "--json"])).stdout);
+        } catch {}
+        if (this.login !== login) return;
+        const finished = info && info.state !== "live";
+        if (finished || n % 8 === 0) await this.loadMachines();
+        this.readLogin(login, text, finished ? info : null);
+        cx.notify();
+        if (login.phase === "failed") return;
+        if (login.phase === "done") return this.finishLogin(login);
+      }
+    });
+  }
+
+  // Works out the phase from the login terminal's screen. info: set once the terminal has ended.
+  readLogin(login, text, info) {
+    const clean = text.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "").replace(/\r/g, "").replace(/\s+$/, "");
+    const all = clean.split("\n").map((l) => l.replace(/\s+$/, "")).filter((l) => l.trim());
+    login.lines = all.slice(-8).join("\n");
+    const last = all[all.length - 1] ?? "";
+    const promptRe = /(password|passphrase|verification code|one-time|otp|pin)[^\n]*[:?]\s*$/i;
+    const url = clean.match(/https:\/\/login\.tailscale\.com\/\S+/)?.[0] ?? clean.match(/https?:\/\/[^\s"'<>]+/)?.[0];
+    if (info) {
+      const ok = info.exit_code === 0 || this.mstate[login.machine] === "connected";
+      login.phase = ok ? "done" : "failed";
+      if (!ok) login.error = all.filter((l) => !/^hint:/.test(l)).slice(-3).join("\n") || `exited with ${info.exit_code}`;
+      return;
+    }
+    if (this.mstate[login.machine] === "connected" && login.phase === "link") { login.phase = "done"; return; }
+    login.prompts = all.filter((l) => promptRe.test(l)).length;
+    if (promptRe.test(last)) {
+      if (login.phase === "password") return;
+      // Still the prompt we answered: the answer hasn't been taken yet.
+      if (login.phase === "checking" && login.prompts <= login.sentAt) return;
+      // The same prompt again after an answer: refused. A different one (a 2FA code) is a new question.
+      if (login.phase === "checking" && last.trim() === login.prompt) {
+        const why = all[all.length - 2] ?? "";
+        login.error = /denied|incorrect|wrong|invalid|failed/i.test(why) ? why.trim() : "Wrong password, try again.";
+      } else login.error = null;
+      login.phase = "password";
+      login.prompt = last.trim();
+      this.pw.set_value("");
+      this.pw.focus();
+      return;
+    }
+    if (url) {
+      login.url = url;
+      if (!login.opened) { login.opened = true; exec("open", [url]).catch(() => {}); }
+      login.phase = "link";
+      return;
+    }
+    if (login.phase === "password" || login.phase === "checking") { login.phase = "checking"; return; }
+    if (/\?\s*$|\(yes\/no/i.test(last)) { login.phase = "other"; return; }
+  }
+
+  sendPassword() {
+    const login = this.login;
+    if (!login || login.phase !== "password" || !login.address) return;
+    const pw = this.pw.value();
+    this.pw.set_value("");
+    login.error = null;
+    login.phase = "checking";
+    login.sentAt = login.prompts; // a prompt beyond these is a new question (or a refusal)
+    this.handle.focus();
+    hc(["send", "--force", login.address, pw]).catch((e) => { login.error = String(e?.message ?? e); });
+  }
+
+  finishLogin(login) {
+    const name = login.machine;
+    this.dropTerminal(login.address, false);
+    this.login = null;
+    this.mstate[name] = "connected";
+    this.input.focus();
+    notify({ title: `${name} connected`, body: "Its spaces and agents show in sesh again.", level: "success" });
+  }
+
+  // Esc / Cancel / closing sesh: end a running login so nothing waits for a password.
+  stopLogin() {
+    const login = this.login;
+    if (!login) return;
+    this.login = null;
+    this.pw.set_value("");
+    if (login.address) this.dropTerminal(login.address, login.phase !== "failed");
+    this.input?.focus();
+  }
+
+  dropTerminal(address, kill) {
+    (kill ? hc(["kill", address]) : Promise.resolve()).then(() => hc(["rm", address])).catch(() => {});
+  }
+
+  // Enter while the login card shows: password -> send; failed -> try again.
+  loginEnter(cx) {
+    const l = this.login;
+    if (!l) return;
+    if (l.phase === "password") this.sendPassword();
+    else if (l.phase === "failed") this.startLogin(l.machine, cx);
+  }
 
   get view() { return shared("sesh.view") === "agents" ? "agents" : "spaces"; }
   setView(v) { if (v !== this.view) { setShared("sesh.view", v); this.reset(); } }
@@ -155,9 +293,11 @@ export default class Sesh extends View {
     this.at = Math.max(0, i);
   }
 
-  // r: a machine row to apply, or null to go back unchanged.
-  closePicker(r) {
+  // r: a machine row to apply, or null to go back unchanged. A machine that needs a login logs in
+  // first (the picker stays; the row turns green once connected).
+  closePicker(r, cx) {
     if (!this.picking) return;
+    if (r?.login) { if (cx && !this.login) this.startLogin(r.value, cx); return; }
     if (r) setShared("sesh.machine", r.value);
     this.picking = false;
     this.setQuery(this.saved);
@@ -173,38 +313,22 @@ export default class Sesh extends View {
         blocked: a.filter((x) => x.status === "blocked").length };
     };
     const names = machines().map((m) => m.name).filter(Boolean);
-    const up = (n) => (this.mstate[n] ?? (machines().find((m) => m.name === n)?.layout === "ready" ? "connected" : "unreachable")) === "connected";
-    names.sort((a, b) => (up(b) - up(a)) || a.localeCompare(b));
+    const st = (n) => this.mstate[n] ?? (machines().find((m) => m.name === n)?.layout === "ready" ? "connected" : "unreachable");
+    const up = (n) => st(n) === "connected";
+    const rank = (n) => (up(n) ? 0 : st(n) === "needs_login" ? 1 : 2);
+    names.sort((a, b) => (rank(a) - rank(b)) || a.localeCompare(b));
     return [
       { kind: "machine", key: "m:all", label: "all machines", value: null, icon: ICON.all, up: true, ...stats(() => true) },
       { kind: "machine", key: "m:here", label: "this computer", value: HERE, icon: ICON.local, up: true, ...stats((m) => m == null) },
       ...names.map((n) => ({ kind: "machine", key: `m:${n}`, label: n, value: n, icon: ICON.server, up: up(n),
-        state: this.mstate[n] ?? (up(n) ? "connected" : "unreachable"), ...stats((m) => m === n) })),
+        state: st(n), login: st(n) === "needs_login", ...stats((m) => m === n) })),
     ];
   }
-
-  tilde(p) { return p && p.startsWith(this.home) ? "~" + p.slice(this.home.length) : p; }
 
   setMode(m, cx) {
     this.setView("spaces");
     this.mode = m; this.reset();
     setShared("sesh.mode", m);
-    this.loadFind(cx);
-  }
-
-  loadFind(cx) {
-    if (this.mode === "find" && !this.found.length && !this.finding) {
-      this.finding = true;
-      cx.spawn(async (cx) => {
-        try {
-          const r = await exec("find", [this.home, "-maxdepth", "3", "-type", "d",
-            "-not", "-path", "*/.*", "-not", "-path", "*/node_modules*", "-not", "-path", "*/Library*"], { timeout: 8000 });
-          this.found = r.stdout.split("\n").filter(Boolean).slice(0, 4000);
-        } catch {}
-        this.finding = false;
-        cx.notify();
-      });
-    }
   }
 
   setAgentMode(m) { this.setView("agents"); this.amode = m; this.reset(); setShared("sesh.amode", m); }
@@ -212,17 +336,21 @@ export default class Sesh extends View {
   command(c, cx) {
     const sel = this.rows()[this.at];
     const agentView = this.view === "agents";
+    if (this.login) return; // the login card takes Enter / Esc only
     if (this.pending && c !== "kill") return; // the confirm card takes Enter / Ctrl+D / Esc only
     if (c === "view") this.toggleView();
     else if (c === "machine") this.picking ? this.move(1) : this.openPicker();
-    else if (c === "space" && this.picking && !this.filter) this.closePicker(sel);
+    else if (c === "space" && this.picking && !this.filter) this.closePicker(sel, cx);
     else if (c === "space" && this.picking) this.input.replace(" ");
-    else if (this.picking) return; // view filters and actions wait until a machine is picked
+    else if (this.picking) { // ^j ^k move, ^l uses (or logs in to) the machine, ^h goes back
+      if (c === "down") this.move(-1);
+      else if (c === "up") this.move(1);
+      else if (c === "open") this.closePicker(sel, cx);
+      else if (c === "fold") this.closePicker(null);
+      return; // view filters and actions wait until a machine is picked
+    }
     else if (c === "all") agentView ? this.setAgentMode("all") : this.setMode("all", cx);
     else if (c === "spaces") this.setMode("space", cx);
-    else if (c === "configs") this.setMode("config", cx);
-    else if (c === "zoxide") this.setMode("zoxide", cx);
-    else if (c === "find") this.setMode("find", cx);
     else if (c === "recent") this.setMode("recent", cx);
     else if (c === "needs") this.setAgentMode("needs");
     else if (c === "working") this.setAgentMode("working");
@@ -246,9 +374,28 @@ export default class Sesh extends View {
   // together. ^h / a header click folds one only until sesh closes; ^l / Enter opens it again.
   isFolded(m) { return (this.closed ??= new Set()).has(m.value); }
   setFolded(m, folded) { this.closed ??= new Set(); folded ? this.closed.add(m.value) : this.closed.delete(m.value); }
-  // sel: a header or a row; fold its machine (true) or open it (false), keeping the selection on it.
+  // Day groups under a machine: Today and Yesterday start open, older days folded. A fold or open
+  // is kept until sesh closes, as for machines. Key: "<machine>|<day key>".
+  isDayFolded(mkey, dkey) {
+    const k = `${mkey}|${dkey}`;
+    return this.dayFold?.has(k) ? this.dayFold.get(k) : !(dkey === "today" || dkey === "yday");
+  }
+  // sel: a day header; fold it (true) or open it (false), keeping the selection on it.
+  foldDay(sel, folded) {
+    (this.dayFold ??= new Map()).set(`${sel.mkey}|${sel.dkey}`, folded);
+    const rows = this.rows();
+    const i = folded ? rows.findIndex((r) => r.kind === "day" && r.mkey === sel.mkey && r.dkey === sel.dkey)
+      : rows.findIndex((r) => r.kind === "space" && r.mkey === sel.mkey && r.dkey === sel.dkey);
+    this.at = Math.max(0, i);
+  }
+  // sel: a header or a row. ^h on a space folds its day, ^h on a day folds its machine; ^l opens.
   fold(sel, folded) {
     if (!sel || this.picking) return;
+    if (sel.kind === "day") {
+      if (!folded) return sel.folded ? this.foldDay(sel, false) : undefined;
+      return this.fold({ kind: "space", mkey: sel.mkey }, true);
+    }
+    if (sel.kind === "space" && sel.dkey && folded && !this.filter) return this.foldDay(sel, true);
     const value = sel.kind === "head" ? sel.value : sel.mkey;
     const m = value === FOLDERS ? this.foldersHead() : this.machineRows().find((x) => x.value === value);
     if (!m || this.isFolded(m) === folded) return;
@@ -258,7 +405,7 @@ export default class Sesh extends View {
       : rows.findIndex((r) => r.mkey === value);
     this.at = Math.max(0, i);
   }
-  selectable(r) { return r && (r.kind !== "head" || r.folded || !r.count); }
+  selectable(r) { return r && ((r.kind !== "head" && r.kind !== "day") || r.folded || !r.count); }
 
   // Marked rows that still exist, in this view (spaces or agents), from the unfiltered list.
   marks() {
@@ -269,7 +416,14 @@ export default class Sesh extends View {
   // Ctrl+V: mark or unmark the row (a header: all of that machine's rows), then move to the next.
   mark(sel) {
     if (!sel || this.picking) return;
-    if (sel.kind === "head") {
+    if (sel.kind === "day") {
+      const all = this.rows().filter((r) => r.kind === "space" && r.mkey === sel.mkey && r.dkey === sel.dkey);
+      const day = this.spaceRows().filter((r) => r.kind === "space" && r.mkey === sel.mkey
+        && dayBucket((shared("space.visited") ?? {})[r.space.id]).key === sel.dkey);
+      const list = all.length ? all : day;
+      const on = list.every((r) => this.marked.has(r.key));
+      for (const r of list) on ? this.marked.delete(r.key) : this.marked.add(r.key);
+    } else if (sel.kind === "head") {
       const all = (this.view === "agents" ? this.agentRows() : this.spaceRows()).filter((r) => this.markable(r) && r.mkey === sel.value);
       const on = all.every((r) => this.marked.has(r.key));
       for (const r of all) on ? this.marked.delete(r.key) : this.marked.add(r.key);
@@ -395,10 +549,11 @@ export default class Sesh extends View {
       const folderView = this.view === "spaces" && this.mode !== "all" && this.mode !== "space";
       if (!list.length && (q || m.up || folderView)) continue;
       const folded = !q && this.isFolded(m);
-      if (!folded) out.push(...list.slice(0, 400));
+      const dated = !q && this.view === "spaces" && (this.mode === "all" || this.mode === "space");
+      if (!folded) out.push(...(dated ? this.dayTree(list, m.value) : list.slice(0, 400)));
       out.push({ ...m, kind: "head", key: `h:${m.value}`, folded, count: list.length });
     }
-    // This computer's folders (configs, zoxide, find) get their own group above every machine, so a
+    // The recent list gets its own group above every machine, so a
     // long folder list never pushes other machines' spaces out of view.
     let dirs = by[FOLDERS] ?? [];
     if (q) dirs = dirs.map((r) => ({ ...r, m: fuzzy(r.label, q) ?? (r.extra && fuzzy(`${r.label} ${r.extra}`, q) ? { score: 0, hits: [] } : null) })).filter((r) => r.m).sort((a, b) => b.m.score - a.m.score);
@@ -410,9 +565,31 @@ export default class Sesh extends View {
     return out;
   }
 
+  // A machine's spaces (newest first) as day groups, in the list's bottom-up order: each day's
+  // spaces, then its header (drawn above them); the newest day comes first (nearest the prompt).
+  // Rows carry tree guides: lastDay (the bottom day, └─) and lastInDay (its bottom row).
+  dayTree(list, mkey) {
+    const seen = shared("space.visited") ?? {}, now = new Date();
+    const days = new Map();
+    for (const r of list) {
+      if (r.kind !== "space") continue;
+      const b = dayBucket(r.space.active ? now.getTime() : seen[r.space.id], now);
+      if (!days.has(b.key)) days.set(b.key, { ...b, rows: [] });
+      days.get(b.key).rows.push({ ...r, dkey: b.key, when: visitTime(r.space.active ? now.getTime() : seen[r.space.id], b.key) });
+    }
+    const out = [];
+    [...days.values()].sort((a, b) => a.order - b.order).forEach((d, di) => {
+      const lastDay = di === 0, folded = this.isDayFolded(mkey, d.key);
+      const st = d.rows.map((r) => r.space.status);
+      if (!folded) d.rows.slice(0, 400).forEach((r, i) => out.push({ ...r, lastDay, lastInDay: i === 0 }));
+      out.push({ kind: "day", key: `d:${mkey}|${d.key}`, mkey, dkey: d.key, label: d.label, lastDay, folded,
+        count: d.rows.length, blocked: st.filter((s) => s === "blocked").length, working: st.filter((s) => s === "working").length });
+    });
+    return out;
+  }
+
   spaceRows() {
-    const want = (k) => this.mode === "all" ? k !== "find" : this.mode === k;
-    const local = this.machine === null || this.machine === HERE; // configs/zoxide/find are this computer's
+    const want = (k) => this.mode === "all" || this.mode === k;
     const out = [];
     const sp = spaces();
     if (want("space")) {
@@ -427,21 +604,7 @@ export default class Sesh extends View {
       const when = (s) => (s.active ? Infinity : seen[s.id] ?? -1);
       const ordered = sp.filter((s) => this.onMachine(s.machine)).sort((a, b) => (when(b) - when(a)) || (a.index - b.index));
       for (const s of ordered) out.push({ kind: "space", key: `s:${s.id}`, label: s.name, extra: s.machine ?? "", space: s, mkey: FOLDERS, recent: true });
-      return out;
     }
-    if (!local) return out;
-    if (want("config")) {
-      for (const c of this.configs) {
-        const open = sp.find((s) => s.name === c.name);
-        if (this.mode === "all" && open) continue; // already listed as a space
-        out.push({ kind: "config", key: `c:${c.name}`, label: c.name, config: c, open, mkey: FOLDERS });
-      }
-    }
-    const openDirs = new Set([...sp.map((s) => s.folder), ...panes().map((p) => p.cwd)].filter(Boolean));
-    if (want("zoxide")) {
-      for (const d of this.zoxide) if (!openDirs.has(d)) out.push({ kind: "zoxide", key: `z:${d}`, label: this.tilde(d), path: d, mkey: FOLDERS });
-    }
-    if (want("find")) for (const d of this.found) out.push({ kind: "find", key: `f:${d}`, label: this.tilde(d), path: d, mkey: FOLDERS });
     return out;
   }
 
@@ -484,22 +647,14 @@ export default class Sesh extends View {
   go(r) {
     if (!r) return;
     if (r.kind === "head") return this.fold(r, !r.folded);
+    if (r.kind === "day") return this.foldDay(r, !r.folded);
     this.close();
     if (r.kind === "agent") return r.agent ? run("agent.focus", { terminal: r.address }) : run("terminal.peek", { terminal: r.address });
     if (r.kind === "space") return run("space.select", { id: r.space.id });
-    if (r.kind === "config") {
-      if (r.open) return run("space.select", { id: r.open.id });
-      const path = r.config.path.replace(/^~(?=\/|$)/, this.home);
-      const args = { name: r.config.name, folder: path, machine: "" };
-      if (r.config.startup_command) args.argv = r.config.startup_command.split(/\s+/);
-      return run("space.new", args);
-    }
-    exec("zoxide", ["add", r.path]).catch(() => {});
-    run("space.new", { folder: r.path, machine: "" }); // my-spaces then asks for its name
   }
 
   loadPreview(r, cx) {
-    if (!r || r.kind === "machine" || r.kind === "head" || r.key in this.preview) return;
+    if (!r || r.kind === "machine" || r.kind === "head" || r.kind === "day" || r.key in this.preview) return;
     this.preview[r.key] = null;
     cx.spawn(async (cx) => {
       let text = "";
@@ -511,9 +666,6 @@ export default class Sesh extends View {
           const ps = panes().filter((p) => p.tab === tab?.id && p.terminal);
           const p = ps.find((p) => p.focused) ?? ps[0];
           if (p) text = (await hc(["read", p.terminal, "--lines", "32"])).stdout;
-        } else {
-          const dir = r.kind === "config" ? r.config.path.replace(/^~(?=\/|$)/, this.home) : r.path;
-          text = (await exec("ls", ["-1p", dir])).stdout.split("\n").slice(0, 34).join("\n");
         }
       } catch (e) { text = String(e?.message ?? e); }
       this.preview[r.key] = text.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "").replace(/\s+$/, "");
@@ -550,9 +702,64 @@ export default class Sesh extends View {
           .child(btn("sh-yes", "Confirm  ↵ / ^d", true, () => this.confirmPending(true)))));
   }
 
+  // The card over sesh while `hc machine login` runs: a link it opened, a password field, or the error.
+  loginCard(t, mono) {
+    const l = this.login, m = l.machine;
+    const btn = (id, label, primary, act) => h_flex().id(id).h(30).px(14).items_center().rounded(7).cursor_pointer()
+      .border_1().border_color(primary ? t.accent : t.input).bg(primary ? t.accent : t.raised)
+      .text_color(primary ? (t.accent_foreground ?? "#0b1020") : t.foreground).text_size(12).hover((s) => s.opacity(0.88))
+      .on_click((_e, cx) => { act(cx); cx.notify(); }).child(label);
+    const spin = () => div().flex_none().text_color(t.accent).frames(["◐", "◓", "◑", "◒"], 120);
+    const title = {
+      starting: `Logging in to ${m}`, checking: `Logging in to ${m}`, link: `Logging in to ${m}`,
+      password: `󰌆 Password for ${m}`, other: `${m} is asking something`, failed: `Couldn't log in to ${m}`,
+    }[l.phase] ?? `Logging in to ${m}`;
+    const detail = {
+      starting: `Running hc machine login ${m}…`,
+      checking: "Checking…",
+      link: "Tailscale wants you to sign in. The link is open in your browser; this closes by itself once you're connected.",
+      password: "hc machine login is asking for it. It goes straight to the login and isn't saved.",
+      other: "Answer it in a tab: the login moves into the current tab.",
+      failed: "The login ended without connecting.",
+    }[l.phase] ?? "";
+    const busy = l.phase === "starting" || l.phase === "checking" || l.phase === "link";
+    const term = l.lines || (l.error && l.phase === "failed" ? "" : `$ hc machine login ${m}`);
+    return div().absolute().top(0).left(0).right(0).bottom(0).bg("#05080fa0").flex().items_center().justify_center()
+      .child(v_flex().id("sh-login").w(520).p(18).gap(10).rounded(10).border_1()
+        .border_color(l.phase === "failed" ? t.blocked : l.phase === "password" ? t.accent : t.input).bg(t.popover)
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .child(h_flex().gap(8).items_center()
+          .when(busy, (el) => el.child(spin()))
+          .child(div().flex_1().text_size(15).font_semibold().text_color(t.foreground).child(title))
+          .child(div().text_size(11).text_color(t.dim).child("esc")))
+        .child(div().text_size(12).text_color(t.muted).child(detail))
+        .when(Boolean(term), (el) => el.child(v_flex().rounded(6).bg(t.background).border_1().border_color(t.border).px(10).py(8)
+          .font_family(mono).text_size(11.5).text_color(t.muted).overflow_hidden()
+          .children(term.split("\n").map((line) => div().whitespace_nowrap().truncate().child(line || " ")))))
+        .when(l.phase === "link" && Boolean(l.url), (el) => el.child(div().text_size(11.5).text_color(t.ansi6).truncate().child(l.url)))
+        .when(l.phase === "password", (el) => el.child(h_flex().h(34).px(10).gap(8).items_center().rounded(6).border_1()
+          .border_color(l.error ? t.blocked : t.accent).bg(t.background)
+          .child(div().flex_none().text_color(t.dim).child("󰌋"))
+          .child(Input.new(this.pw).flex_1().h_full().font_family(mono).text_size(13).text_color(t.foreground))))
+        .when(Boolean(l.error) && l.phase !== "failed", (el) => el.child(div().text_size(11.5).text_color(t.blocked).child(`✕ ${l.error}`)))
+        .when(l.phase === "failed" && Boolean(l.error), (el) => el.child(div().text_size(11.5).text_color(t.blocked).child(l.error)))
+        .child(h_flex().pt(6).gap(8).justify_end()
+          .when(l.phase === "link", (el) => el
+            .child(btn("sh-l-copy", "Copy link", false, () => exec("sh", ["-c", 'printf %s "$1" | pbcopy', "sh", l.url]).catch(() => {})))
+            .child(btn("sh-l-open", "Open again", false, () => exec("open", [l.url]).catch(() => {}))))
+          .when(l.phase === "other" && Boolean(l.address), (el) => el.child(btn("sh-l-tab", "Open in a tab", true, () => {
+            const a = l.address;
+            this.login = null; // the tab owns it now
+            this.close();
+            run("terminal.keep", { terminal: a });
+          })))
+          .child(btn("sh-l-cancel", l.phase === "failed" ? "Close  esc" : "Cancel  esc", false, () => this.stopLogin()))
+          .when(l.phase === "password", (el) => el.child(btn("sh-l-send", "Log in  ↵", true, () => this.sendPassword())))
+          .when(l.phase === "failed", (el) => el.child(btn("sh-l-retry", "Try again  ↵", true, (cx) => this.startLogin(m, cx))))));
+  }
+
   machinePreview(t, r) {
-    if (r.value === FOLDERS && this.mode === "recent") return div().text_size(11.5).text_color(t.dim).child("Open spaces on every machine, the one you used last nearest the prompt. Enter goes to it.");
-    if (r.value === FOLDERS) return div().text_size(11.5).text_color(t.dim).child("sesh configs, zoxide and found folders on this computer. Enter on one opens it as a new space.");
+    if (r.value === FOLDERS) return div().text_size(11.5).text_color(t.dim).child("Open spaces on every machine, the one you used last nearest the prompt. Enter goes to it.");
     const line = (a, b, c, dim) => h_flex().gap(10).text_size(11.5).text_color(dim ? t.dim : t.muted)
       .child(div().w(140).truncate().child(a)).child(div().w(90).whitespace_nowrap().child(b)).child(div().child(c));
     if (r.value === null) {
@@ -565,9 +772,14 @@ export default class Sesh extends View {
     }
     const sp = spaces().filter((s) => (r.value === HERE ? s.machine == null : s.machine === r.value));
     const ag = agents().filter((a) => (r.value === HERE ? machineOf(a.address) == null : machineOf(a.address) === r.value));
-    const state = r.value === HERE ? "this computer" : r.state ?? "unknown";
+    const state = r.value === HERE ? "this computer" : r.login ? "needs login" : r.state ?? "unknown";
+    const info = this.minfo[r.value];
     return v_flex().gap(3).overflow_hidden()
-      .child(div().text_size(11.5).text_color(r.up ? t.ansi2 : t.dim).pb(4).child(`● ${state}`))
+      .child(div().text_size(11.5).text_color(r.up ? t.ansi2 : r.login ? t.ansi3 : t.dim).pb(4)
+        .child(`${r.login ? "󰌆" : "●"} ${state}${info?.host ? " · " + info.host : ""}${info?.version ? " · core " + info.version : ""}`))
+      .when(Boolean(r.login), (el) => el.child(div().text_size(11.5).text_color(t.muted).pb(6)
+        .child(`↵ runs hc machine login ${r.value}: a Tailscale link opens in your browser, a password is asked here.`)))
+      .when(!r.up && !r.login && Boolean(info?.why), (el) => el.child(div().text_size(11).text_color(t.dim).pb(6).child(info.why)))
       .child(div().h(2).w(60).rounded(1).bg(machineColor(t, r.value)))
       .child(div().text_size(11).text_color(t.dim).pt(2).child(`spaces · ${sp.length}`))
       .children(sp.slice(0, 8).map((s) => h_flex().gap(8).text_size(11.5).child(div().w(16).text_color(t.accent).child(ICON.space))
@@ -577,11 +789,28 @@ export default class Sesh extends View {
         .child(div().flex_1().truncate().text_color(t.muted).child(a.pane_name || a.title || a.address)).child(this.statusTag(t, a.status))));
   }
 
-  foldersHead() { return { kind: "machine", key: "m:folders", label: this.mode === "recent" ? "recently opened" : "folders", value: FOLDERS, icon: this.mode === "recent" ? ICON.recent : ICON.zoxide, up: true }; }
+  machineLabelOf(mkey) { return mkey === HERE ? "this computer" : mkey; }
+
+  // A day header's preview: its spaces, newest first, with time and status.
+  dayPreview(t, r) {
+    const seen = shared("space.visited") ?? {}, now = new Date();
+    const at = (s) => (s.active ? now.getTime() : seen[s.id]);
+    const list = spaces().filter((s) => (s.machine ?? HERE) === r.mkey && dayBucket(at(s), now).key === r.dkey)
+      .sort((a, b) => (at(b) ?? 0) - (at(a) ?? 0));
+    return v_flex().gap(3).overflow_hidden()
+      .child(div().text_size(11).text_color(t.dim).pb(4).child(`${list.length} space${list.length === 1 ? "" : "s"} last opened ${r.dkey === "never" ? "never" : r.label.toLowerCase()} · ↵ ${r.folded ? "open" : "fold"}`))
+      .children(list.slice(0, 24).map((s) => h_flex().gap(8).text_size(11.5)
+        .child(div().w(16).text_color(t.accent).child(ICON.space))
+        .child(div().flex_1().truncate().text_color(t.muted).child(s.name))
+        .child(div().flex_none().text_size(11).text_color(t.dim).child(visitTime(at(s), r.dkey)))
+        .child(this.statusTag(t, s.status))));
+  }
+
+  foldersHead() { return { kind: "machine", key: "m:folders", label: "recently opened", value: FOLDERS, icon: ICON.recent, up: true }; }
   machineMeta(r) {
-    if (r.value === FOLDERS) return this.mode === "recent" ? `${r.count ?? 0} open spaces, last used first` : `${r.count ?? 0} on this computer`;
+    if (r.value === FOLDERS) return `${r.count ?? 0} open spaces, last used first`;
     const n = (k, one) => (r[k] ? `${r[k]} ${one}${r[k] > 1 ? "s" : ""}` : null);
-    return [n("spaces", "space"), n("agents", "agent"), r.up ? null : r.state].filter(Boolean).join(" · ");
+    return [n("spaces", "space"), n("agents", "agent"), r.up || r.login ? null : r.state].filter(Boolean).join(" · ");
   }
 
   statusTag(t, st, short) {
@@ -605,7 +834,7 @@ export default class Sesh extends View {
     if (this.at < this.top) this.top = this.at;
     if (this.at >= this.top + visibleN) this.top = this.at - visibleN + 1;
     const sel = rows[this.at];
-    const color = { space: t.accent, config: t.muted, recent: t.ansi4, zoxide: t.ansi6, find: t.ansi5, agent: t.ansi5 };
+    const color = { space: t.accent, recent: t.ansi4, agent: t.ansi5 };
 
     const head = (r, i) => {
       const on = i === this.at;
@@ -623,8 +852,26 @@ export default class Sesh extends View {
         .when(r.working > 0, (e) => e.child(div().flex_none().text_size(11).text_color(t.working).child(`◐ ${r.working}`)));
     };
 
+    // F · tree lines: machine ├─ day ├─ space. Guides are drawn top-down; the bottom day is └─.
+    const guide = (text) => div().flex_none().whitespace_nowrap().text_color(t.border).child(text);
+    const dayHead = (r, i) => {
+      const on = i === this.at;
+      return h_flex().id(`sh-${r.key}`).h(ROW).flex_none().px(10).gap(8).items_center().cursor_pointer()
+        .when(on, (el) => el.bg(t.selected ?? t.hover))
+        .hover((el) => el.bg(t.hover))
+        .on_click((_e, cx) => { this.foldDay(r, !r.folded); cx.notify(); })
+        .child(div().w(3).h(ROW - 6).flex_none().rounded(1).when(on, (d) => d.bg(t.accent)))
+        .child(guide(r.lastDay ? "└─" : "├─"))
+        .child(div().w(10).flex_none().text_color(t.ansi3).child(r.folded ? "▸" : "▾"))
+        .child(div().flex_none().text_color(t.ansi3).font_semibold().when(r.folded, (d) => d.opacity(0.75)).child(r.label))
+        .child(div().flex_1().truncate().text_size(11).text_color(t.dim).child(String(r.count)))
+        .when(r.folded && r.blocked > 0, (e) => e.child(div().flex_none().text_size(11).text_color(t.blocked).child(`● ${r.blocked}`)))
+        .when(r.folded && r.working > 0, (e) => e.child(div().flex_none().text_size(11).text_color(t.working).child(`◐ ${r.working}`)));
+    };
+
     const row = (r, i) => {
       if (r.kind === "head") return head(r, i);
+      if (r.kind === "day") return dayHead(r, i);
       const on = i === this.at;
       const s = r.space;
       return h_flex().id(`sh-${r.key}`).h(ROW).flex_none().px(10).gap(9).items_center().cursor_pointer()
@@ -633,7 +880,7 @@ export default class Sesh extends View {
         .when(this.marked.has(r.key), (el) => el.bg(t.selected ?? t.hover))
         .on_click((e, cx) => {
           if (e.modifiers?.platform || e.modifiers?.control || e.modifiers?.shift) this.clickMark(r, e);
-          else if (on) this.go(r); else this.at = i;
+          else if (on) this.picking ? this.closePicker(r, cx) : this.go(r); else this.at = i;
           cx.notify();
         })
         .child(div().w(3).h(ROW - 6).flex_none().rounded(1).when(on, (d) => d.bg(t.accent)))
@@ -647,20 +894,24 @@ export default class Sesh extends View {
           .child(div().flex_none().max_w(150).truncate().text_size(11).text_color(t.dim).child(r.where))
           .child(this.statusTag(t, r.status, r.sub)))
         .when(r.kind === "machine", (el) => el
-          .child(div().w(16).flex_none().text_color(r.value === null ? t.muted : machineColor(t, r.value)).when(!r.up, (d) => d.opacity(0.55)).child(r.icon))
-          .child(r.up ? this.label(t, r, on) : this.label(t, { ...r, sub: true }, false))
+          .child(div().w(16).flex_none().text_color(r.value === null ? t.muted : machineColor(t, r.value)).when(!r.up && !r.login, (d) => d.opacity(0.55)).child(r.icon))
+          .child(r.up || r.login ? this.label(t, r, on) : this.label(t, { ...r, sub: true }, false))
           .child(div().flex_none().text_size(11).text_color(t.dim).child(this.machineMeta(r)))
+          .when(Boolean(r.login), (e) => e.child(this.login?.machine === r.value
+            ? h_flex().flex_none().gap(4).text_size(11).text_color(t.ansi3).child(div().frames(["◐", "◓", "◑", "◒"], 120)).child("logging in…")
+            : div().flex_none().px(5).rounded(4).border_1().border_color(t.ansi3).text_size(10.5).text_color(t.ansi3).child("󰌆 needs login")))
           .when(r.blocked > 0, (e) => e.child(div().flex_none().text_size(11).text_color(t.blocked).child(`● ${r.blocked}`)))
           .when(r.working > 0, (e) => e.child(div().flex_none().text_size(11).text_color(t.working).child(`◐ ${r.working}`)))
           .when(r.value === this.machine, (e) => e.child(div().flex_none().text_size(11).text_color(t.dim).child("(current)"))))
+        .when(Boolean(r.dkey), (el) => el.child(guide(`${r.lastDay ? "  " : "│ "} ${r.lastInDay ? "└─" : "├─"}`)))
         .when(r.kind !== "agent" && r.kind !== "machine", (el) => el
           .child(div().w(16).flex_none().text_color(color[r.kind]).child(ICON[r.kind]))
           .child(this.label(t, r, on))
           .when(r.kind === "space", (el) => el
             .when(Boolean(r.recent && s.machine), (e) => e.child(div().flex_none().text_size(11).text_color(machineColor(t, s.machine)).child(`${ICON.server} ${s.machine}`)))
+            .when(Boolean(r.when), (e) => e.child(div().flex_none().text_size(11).text_color(t.dim).child(r.when)))
             .child(this.statusTag(t, s.status))
-            .when(s.active, (e) => e.child(div().text_size(11).text_color(t.dim).child("(current)"))))
-          .when(r.kind === "config" && Boolean(r.open), (el) => el.child(div().text_size(11).text_color(t.dim).child("open"))));
+            .when(s.active, (e) => e.child(div().text_size(11).text_color(t.dim).child("(current)")))));
     };
 
     const chip = (id, on, text, act) => div().id(id).px(8).cursor_pointer().when(on, (d) => d.bg(t.accent).text_color(t.accent_foreground ?? "#0b1020"))
@@ -668,6 +919,7 @@ export default class Sesh extends View {
     const viewChip = h_flex().flex_none().rounded(5).border_1().border_color(t.border).overflow_hidden()
       .child(chip("sh-v-spaces", !agentView, "spaces", (_e, cx) => { this.setView("spaces"); cx.notify(); }))
       .child(chip("sh-v-agents", agentView, "agents", (_e, cx) => { this.setView("agents"); cx.notify(); }));
+    const needLogin = Object.values(this.mstate).filter((s) => s === "needs_login").length;
     const machineChip = h_flex().id("sh-machine").flex_none().gap(5).px(7).rounded(5).border_1().cursor_pointer()
       .border_color(this.picking ? t.ansi3 : this.machine === null ? t.border : machineColor(t, this.machine))
       .when(this.picking, (d) => d.bg(t.ansi3))
@@ -675,7 +927,8 @@ export default class Sesh extends View {
       .on_mouse_down("right", (_e, cx) => { setShared("sesh.machine", null); this.reset(); cx.notify(); })
       .child(div().text_color(this.picking ? t.popover : t.ansi3).font_bold().child("^s"))
       .child(div().text_color(this.picking ? t.popover : this.machine === null ? t.dim : machineColor(t, this.machine))
-        .child(`${ICON.machine} ${this.picking ? "picking machine…" : this.machineLabel()}`));
+        .child(`${ICON.machine} ${this.picking ? "picking machine…" : this.machineLabel()}`))
+      .when(needLogin > 0, (d) => d.child(div().text_color(this.picking ? t.popover : t.ansi3).child(`󰌆 ${needLogin}`)));
 
     const modes = agentView ? AGENT_MODES : SPACE_MODES;
     const cur = agentView ? this.amode : this.mode;
@@ -696,17 +949,18 @@ export default class Sesh extends View {
       .child(div().text_size(11.5).text_color(t.dim).child(`${rows.filter((r) => r.kind !== "head").length}/${this.rows("").filter((r) => r.kind !== "head").length}${this.marks().length ? ` · ${this.marks().length} marked` : ""}`));
 
     const kbd = (k, text, act, hi) => h_flex().id(`sh-k-${k}`).flex_none().gap(4).items_center().cursor_pointer()
-      .on_click((_e, cx) => { act(); cx.notify(); })
+      .on_click((_e, cx) => { act(cx); cx.notify(); })
       .child(div().px(4).rounded(3).border_1().border_color(t.border).bg(t.raised).text_color(t.foreground).child(k))
       .child(div().text_color(hi ? t.ansi2 : t.dim).child(text));
     const hints = this.picking ? h_flex().gap(14).px(12).pt(4).pb(7).text_size(11).border_t(1).border_color(t.border)
-      .child(kbd("↵", "use machine", () => this.closePicker(sel), true))
-      .child(kbd("↑↓", "move", () => {}))
+      .child(kbd("↵", sel?.login ? "log in" : "use machine", (cx) => this.closePicker(sel, cx), true))
+      .child(kbd("^j ^k", "move", () => {}))
+      .child(kbd("^l", sel?.login ? "log in" : "use", (cx) => this.closePicker(sel, cx)))
       .child(kbd("^s", "next machine", () => this.move(1)))
-      .child(kbd("esc", "back", () => this.closePicker(null)))
+      .child(kbd("^h esc", "back", () => this.closePicker(null)))
     : h_flex().gap(14).px(12).pt(4).pb(7).text_size(11).border_t(1).border_color(t.border)
       .child(kbd("tab", agentView ? "spaces" : "agents", () => this.toggleView(), true))
-      .child(kbd("↵ ␣", sel?.kind === "head" ? "open" : agentView ? "focus" : "go", () => this.go(sel)))
+      .child(kbd("↵ ␣", sel?.kind === "head" || sel?.kind === "day" ? "open" : agentView ? "focus" : "go", () => this.go(sel)))
       .child(kbd("^j ^k", "move", () => {}))
       .child(kbd("^h ^l", "fold / open", () => this.fold(sel, !(sel?.kind === "head" && sel.folded)), true))
       .child(kbd("^v", "mark", () => this.mark(sel)))
@@ -718,14 +972,14 @@ export default class Sesh extends View {
 
     this.loadPreview(sel, cx);
 
-    const previewTitle = !sel ? "" : sel.kind === "machine" || sel.kind === "head" ? sel.label : sel.kind === "agent"
+    const previewTitle = !sel ? "" : sel.kind === "day" ? `${sel.label} · ${this.machineLabelOf(sel.mkey)}` : sel.kind === "machine" || sel.kind === "head" ? sel.label : sel.kind === "agent"
       ? `${sel.label} · ${sel.program?.name ?? "agent"} · ${sel.address}`
-      : sel.kind === "space" ? `${sel.space.name}${sel.space.branch ? "  " + sel.space.branch : ""}`
-      : sel.kind === "config" ? `${sel.config.name} · ${sel.config.path}` : sel.label;
+      : sel.kind === "space" ? `${sel.space.name}${sel.space.branch ? "  " + sel.space.branch : ""}` : sel.label;
 
     const preview = v_flex().flex_1().min_w(0).h_full().border_l(1).border_color(t.border).p(12).gap(8).overflow_hidden()
       .child(div().text_size(12).text_color(t.accent).truncate().child(previewTitle))
       .when(sel?.kind === "machine" || sel?.kind === "head", (el) => el.child(this.machinePreview(t, sel)))
+      .when(sel?.kind === "day", (el) => el.child(this.dayPreview(t, sel)))
       .when(sel?.kind === "agent", (el) => el.child(h_flex().gap(8).text_size(12).text_color(t.muted)
         .child(div().flex_1().truncate().child(sel.agent ? `${sel.agent.space_name} › ${sel.agent.tab_name}` : `sub-agent · ${sel.where}`))
         .child(this.statusTag(t, sel.status))))
@@ -734,12 +988,11 @@ export default class Sesh extends View {
           .child(div().w(18).text_color(t.dim).child(String(tb.index)))
           .child(div().flex_1().truncate().text_color(tb.active ? t.foreground : t.muted).child(tb.name))
           .child(this.statusTag(t, tb.status))))))
-      .when(sel?.kind !== "machine" && sel?.kind !== "head", (el) => el.child(div().flex_1().min_h(0).overflow_hidden().rounded(6).bg(t.background).p(8).text_size(11.5).text_color(t.muted)
+      .when(sel?.kind !== "machine" && sel?.kind !== "head" && sel?.kind !== "day", (el) => el.child(div().flex_1().min_h(0).overflow_hidden().rounded(6).bg(t.background).p(8).text_size(11.5).text_color(t.muted)
         .child(v_flex().children((this.preview[sel?.key] ?? (sel ? "…" : "")).split("\n").slice(-34).map((l) =>
           div().whitespace_nowrap().child(l || " "))))));
 
-    const empty = this.picking ? "no machine matches" : agentView ? `no agents${this.machine === null ? "" : " on " + this.machineLabel()}`
-      : this.mode === "find" && !this.found.length ? "searching…" : "no matches";
+    const empty = this.picking ? "no machine matches" : agentView ? `no agents${this.machine === null ? "" : " on " + this.machineLabel()}` : "no matches";
     const list = v_flex().id("sh-list").flex_1().min_h(0).overflow_hidden().justify_end()
       .on_size_change((size, cx) => { const h = size.height; if (Math.abs(h - (this.listH ?? 0)) > 1) { this.listH = h; cx.notify(); } })
       .on_scroll_wheel((e, cx) => { this.top = Math.max(0, Math.min(total - visibleN, this.top + Math.sign(e.delta.y) * 2)); this.at = Math.min(Math.max(this.at, this.top), this.top + visibleN - 1); cx.notify(); })
@@ -751,12 +1004,15 @@ export default class Sesh extends View {
       .on_action("sesh_view", (_e, cx) => { if (!this.picking) { this.toggleView(); cx.notify(); } })
       .on_key_down((e, cx) => {
         const k = e.key, ctrl = e.modifiers.control;
+        if (this.login && k === "enter") { this.loginEnter(cx); cx.stop_propagation(); cx.notify(); return; }
         if (k === "escape") {
+          if (this.login) { this.stopLogin(); cx.stop_propagation(); cx.notify(); return; }
           if (this.pending) { this.confirmPending(false); cx.stop_propagation(); cx.notify(); return; }
           if (this.picking) { this.closePicker(null); cx.stop_propagation(); cx.notify(); return; }
           if (this.marked.size) { this.marked.clear(); this.anchor = null; cx.stop_propagation(); cx.notify(); return; }
           return this.close();
         }
+        if (this.login) return;
         if (k === "down" || (ctrl && k === "n")) this.move(-1);
         else if (k === "up" || (ctrl && k === "p")) this.move(1);
         else if (k === "pagedown") this.move(-visibleN);
@@ -772,6 +1028,7 @@ export default class Sesh extends View {
       .child(header)
       .child(prompt)
       .child(hints)
-      .when(Boolean(this.pending), (el) => el.child(this.confirmCard(t)));
+      .when(Boolean(this.pending), (el) => el.child(this.confirmCard(t)))
+      .when(Boolean(this.login), (el) => el.child(this.loginCard(t, mono)));
   }
 }
