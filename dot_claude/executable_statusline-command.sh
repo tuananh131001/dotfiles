@@ -1,11 +1,12 @@
 #!/bin/bash
 {
   read -r model
+  read -r effort
   read -r pct
   read -r tokens
   read -r five_pct
   read -r five_reset
-} < <(jaq -r '.model.display_name, (.context_window.used_percentage // ""), (.context_window.total_input_tokens // 0), (.rate_limits.five_hour.used_percentage // ""), (.rate_limits.five_hour.resets_at // "")')
+} < <(jaq -r '.model.display_name, (.effort.level // ""), (.context_window.used_percentage // ""), (.context_window.total_input_tokens // 0), (.rate_limits.five_hour.used_percentage // ""), (.rate_limits.five_hour.resets_at // "")')
 
 fmt=$(awk -v t="$tokens" 'BEGIN{ if (t>=1000000) printf "%.1fM", t/1000000; else if (t>=1000) printf "%.1fk", t/1000; else printf "%d", t }')
 
@@ -20,7 +21,20 @@ color_for() {
 
 pc=$(color_for "$p")
 
-left_part=$(printf '\033[1;36m%s\033[0m \033[2m|\033[0m \033[35m%s\033[0m %s(%s%%)\033[0m' "$model" "$fmt" "$pc" "$p")
+eff=""
+if [ -n "$effort" ]; then
+  case "$effort" in
+    low)    ec='\033[34m' ;;    # blue
+    medium) ec='\033[32m' ;;    # green
+    high)   ec='\033[33m' ;;    # yellow
+    xhigh)  ec='\033[1;33m' ;;  # bold yellow
+    max)    ec='\033[1;31m' ;;  # bold red
+    *)      ec='\033[2m' ;;     # dim
+  esac
+  eff=$(printf " ${ec}%s\033[0m" "$effort")
+fi
+
+left_part=$(printf '\033[1;36m%s\033[0m%s \033[2m|\033[0m \033[35m%s\033[0m %s(%s%%)\033[0m' "$model" "$eff" "$fmt" "$pc" "$p")
 right_part=""
 
 # 5-hour session usage (only present for Claude.ai subscribers, after first API response)
