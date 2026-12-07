@@ -39,7 +39,7 @@ alias ssh_teamlike_1_prod='ssh -i ~/.ssh/teamlike_aws_ec2 -o ProxyCommand="aws s
       --parameters portNumber=%p --region ap-northeast-1 --profile teamlikeprod" anh.nt@i-0a5d7ac47695f65f4'
 alias deep50='mpv https://www.youtube.com/watch?v=YdEk_oLsIec'
 alias deep25='mpv https://www.youtube.com/watch?v=l15BFT7RTEk'
-alias ae-update='git -C ~/.local/share/agent-expert pull --ff-only; and claude plugin marketplace update agent-expert; and claude plugin update agent-expert@agent-expert'
+alias ae-update='~/.local/share/agent-expert/install.sh'
 alias ab-update='agent-browser upgrade; and agent-browser install'
 
 # pnpm
