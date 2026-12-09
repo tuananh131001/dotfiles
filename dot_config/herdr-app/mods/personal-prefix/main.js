@@ -2,7 +2,7 @@
 // No terminal input is sent on cancellation.
 import { View, div } from 'gpui-kit';
 import { v_flex, h_flex } from 'gpui-base';
-import { run, theme, props, closeOverlay, focused, hc, notify, panes, settings, nextCommand, readTextFile, writeTextFile, appHome, setShared } from 'herdr';
+import { run, theme, props, closeOverlay, focused, hc, notify, panes, settings, nextCommand, readTextFile, writeTextFile, appHome, setShared, spaces, openOverlay } from 'herdr';
 
 // [key, description, command, args]; grouped like which-key's columns.
 const GROUPS = [
@@ -89,6 +89,24 @@ export default class Prefix extends View {
     const next = list[(i + step + list.length) % list.length];
     if (next) run('pane.focus', {pane: next.pane});
   }
+  // Closing a tab ends its terminals, so ask first (shipped `confirm` dialog: Enter yes, Esc no).
+  confirmCloseTab() {
+    const tabId = this.target?.tab;
+    if (!tabId) return;
+    const space = spaces().find(s => s.tabs.some(t => t.id === tabId));
+    const tab = space?.tabs.find(t => t.id === tabId);
+    const n = panes().filter(p => p.tab === tabId).length;
+    const last = space && space.tabs.length === 1;
+    openOverlay({
+      mod: 'confirm', kind: 'dialog', width: 380, height: 170,
+      props: {
+        title: `Close tab ${tab ? `"${tab.name}"` : ''}?`,
+        detail: `Ends ${n} ${n === 1 ? 'pane' : 'panes'} and ${n === 1 ? 'its terminal' : 'their terminals'}.` +
+          (last ? ` This is the last tab, so space "${space.name}" closes too.` : ''),
+        command: { name: 'tab.close', args: { id: tabId, confirmed: true } },
+      },
+    });
+  }
   sendPrefix(cx) {
     if (!this.target?.terminal) return this.done();
     cx.spawn(async () => {
@@ -112,6 +130,9 @@ export default class Prefix extends View {
     const action = !e.modifiers.control && !e.modifiers.platform && !e.modifiers.alt && bindings[key];
     // Prefix + o opens sesh on the last view used; Prefix + A opens it on the agents view.
     if (key === 'A') setShared('sesh.view', 'agents');
+    // X closes the tab; x on a tab's only pane closes the tab too. Both ask first.
+    const onlyPane = panes().filter(p => p.tab === this.target?.tab).length <= 1;
+    if (key === 'X' || (key === 'x' && onlyPane)) return this.confirmCloseTab();
     if (action) run(action[0], action[1] ?? {});
     else notify({title: 'Prefix', body: `No action for ${e.keystroke}`, level: 'info'});
   }
