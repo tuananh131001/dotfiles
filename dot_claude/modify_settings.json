@@ -5,7 +5,14 @@ input="$(cat)"
 # has installed jaq).
 for j in jaq jq; do
   if command -v "$j" >/dev/null 2>&1; then
-    printf '%s' "$input" | "$j" '.statusLine = {"type": "command", "command": "bash ~/.claude/statusline-command.sh"}'
+    printf '%s' "$input" | "$j" '
+      .statusLine = {"type": "command", "command": "bash ~/.claude/statusline-command.sh"}
+      # After Claude creates a gh/fj PR, run armin-pr-review and post it on the PR.
+      | "bash \(env.HOME)/.claude/hooks/pr-created-review.sh" as $prhook
+      | .hooks = ((.hooks // {}) | .PostToolUse = (
+          [(.PostToolUse // [])[] | select(any(.hooks[]?; .command == $prhook) | not)]
+          + [{"matcher": "Bash", "hooks": [{"type": "command", "command": $prhook, "timeout": 10}]}]
+        ))'
     exit
   fi
 done
