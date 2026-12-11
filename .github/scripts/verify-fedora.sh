@@ -12,10 +12,10 @@ grep -E '^(PRETTY_NAME)=' /etc/os-release; uname -m
 
 # Core CLIs: Fedora repos (dnf), mise (Fedora-only tools), curl installers.
 for c in git gh chezmoi nvim rg 7z tree-sitter zoxide jq fish fzf mpv \
-         sk btm jaq sops yazi bw starship mise croc; do
+         sk btm jaq sops yazi starship mise croc; do
   if v=$(command -v "$c"); then ok "cmd $c -> $v"; else bad "cmd $c missing"; fi
 done
-for c in sk btm jaq sops yazi bw; do
+for c in sk btm jaq sops yazi; do
   check "$c runs (--version)" "$c" --version
 done
 

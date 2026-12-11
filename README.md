@@ -41,12 +41,12 @@ chezmoi re-add
 ### Encrypted files (age)
 
 Secrets (`encrypted_*.age`) are encrypted with age. The private key lives at
-`~/.config/chezmoi/key.txt`, is never committed, and is backed up in Bitwarden.
+`~/.config/chezmoi/key.txt`, is never committed, and is backed up in a password manager.
 
 On a new machine, restore the key before applying:
 ```bash
 mkdir -p ~/.config/chezmoi
-# paste the key from Bitwarden into ~/.config/chezmoi/key.txt, then
+# paste the key from your password manager into ~/.config/chezmoi/key.txt, then
 chmod 600 ~/.config/chezmoi/key.txt
 chezmoi init     # prompts for the public key (the "# public key: age1..." line in key.txt)
 chezmoi apply
