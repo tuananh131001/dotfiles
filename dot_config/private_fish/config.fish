@@ -7,8 +7,11 @@ __cached_init zoxide init fish
 set -x EDITOR ~/.local/share/bob/nvim-bin/nvim
 set -x VISUAL ~/.local/share/bob/nvim-bin/nvim
 
-# Bitwarden SSH agent (only where its socket exists)
-if test -S $HOME/.bitwarden-ssh-agent.sock
+# SSH agent: a forwarded one (stable link kept by ~/.ssh/rc on ssh login, e.g. in
+# the Tart VM) wins; otherwise Bitwarden's (only where its socket exists)
+if test -S $HOME/.ssh/agent.sock
+    set -x SSH_AUTH_SOCK $HOME/.ssh/agent.sock
+else if test -S $HOME/.bitwarden-ssh-agent.sock
     set -x SSH_AUTH_SOCK $HOME/.bitwarden-ssh-agent.sock
 end
 
