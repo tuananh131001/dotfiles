@@ -1,7 +1,7 @@
 {{ if and (eq .chezmoi.os "linux") (eq .chezmoi.osRelease.id "fedora") -}}
 #!/bin/bash
 # Fedora (incl. the KDE Plasma edition): core CLI packages.
-# skim, bottom, jaq, sops, yazi and bitwarden-cli aren't in Fedora's repos;
+# skim, bottom, jaq, sops and yazi aren't in Fedora's repos;
 # mise installs them (see ~/.config/mise/config.toml and the
 # install-mise-fedora-tools after-script).
 set -euo pipefail

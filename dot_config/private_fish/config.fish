@@ -8,11 +8,13 @@ set -x EDITOR ~/.local/share/bob/nvim-bin/nvim
 set -x VISUAL ~/.local/share/bob/nvim-bin/nvim
 
 # SSH agent: a forwarded one (stable link kept by ~/.ssh/rc on ssh login, e.g. in
-# the Tart VM) wins; otherwise Bitwarden's (only where its socket exists)
+# the Tart VM) wins; otherwise 1Password's (macOS or Linux path, where it exists)
+set -l op_sock "$HOME/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock"
+test -S $op_sock; or set op_sock $HOME/.1password/agent.sock
 if test -S $HOME/.ssh/agent.sock
     set -x SSH_AUTH_SOCK $HOME/.ssh/agent.sock
-else if test -S $HOME/.bitwarden-ssh-agent.sock
-    set -x SSH_AUTH_SOCK $HOME/.bitwarden-ssh-agent.sock
+else if test -S $op_sock
+    set -x SSH_AUTH_SOCK $op_sock
 end
 
 fish_add_path /usr/local/mysql/bin/
