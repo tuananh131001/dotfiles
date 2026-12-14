@@ -9,6 +9,8 @@
 .config/herdr-app/mods/nav-right
 .config/herdr-app/mods/nav-up
 .config/herdr-app/mods/prefix
+.config/herdr-app/mods/space-board
+.config/herdr-app/mods/space-note
 .config/mado
 .config/hypr
 .config/albert

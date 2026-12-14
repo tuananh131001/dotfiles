@@ -18,7 +18,7 @@ const GROUPS = [
   { name: 'spaces', items: [
     ['o', 'sesh', 'mod.open', {name: 'sesh'}], ['A', 'sesh agents', 'mod.open', {name: 'sesh'}], ['N', 'new space', 'space.new'],
     ['W', 'rename space', 'space.rename'], ['D', 'close space', 'space.close'],
-    ['G', 'worktree', 'mod.open', {name: 'worktree'}], ['K', 'space board', 'mod.open', {name: 'space-board'}],
+    ['G', 'worktree', 'mod.open', {name: 'worktree'}],
   ]},
   { name: 'app', items: [
     ['y', 'link hints', 'mod.open', {name: 'personal-link-hints'}], ['b', 'sidebar', 'layout.toggle', {id: 'sidebar'}],

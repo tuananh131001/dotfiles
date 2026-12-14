@@ -8,11 +8,11 @@ import { v_flex, h_flex, ScrollHandle } from "gpui-base";
 import { spaces, machines, panes, run, openOverlay, checking, exec, hc, theme, shared, setShared, watchFolder, window, layout } from "herdr";
 import { statusList, statusDef, assignments, setStatus, NONE_ICON } from "./status.js";
 
-// Space status (editable list, see status.js), kept in shared "space.status".
+// Space status (see status.js), kept in shared "space.status".
 const statuses = assignments;
 const grouping = () => shared("space.groupBy") === "status";
 const foldedSections = () => new Set(shared("space.statusFolded") ?? ["DONE"]);
-// Sections when grouped: the statuses in the board's column order (status.js), then spaces without one.
+// Show groups in status menu order, then spaces without a status.
 const sections = () => [...statusList().map((s) => s.id), null];
 
 function find(node, id) {

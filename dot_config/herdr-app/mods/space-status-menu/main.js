@@ -1,5 +1,5 @@
 // Popup to set a space's status. props { space, overlay }.
-// Writes shared "space.status" = { [spaceId]: statusId } (statuses: see status.js, editable).
+// Writes shared "space.status" = { [spaceId]: statusId } (statuses: see status.js).
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { props, closeOverlay, theme, spaces } from "herdr";
