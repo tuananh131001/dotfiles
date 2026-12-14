@@ -10,7 +10,7 @@ Original app layout: `main`. Migrated layout: `personal` (a personal clone).
 - Tokyo Night palette in `themes/tokyo-night.json` (native terminal/theme palette, not a pixel-identical TUI theme).
 - Agent state colors: blocked #D55E00, working #F0E442, done #56B4E9, idle #0072B2.
 - Sounds disabled.
-- `personal-agents`, cloned from shipped agents: grouped by space by default, static state symbols, three lines (state/space/machine; agent; dimmed cleaned terminal title). Remote machine label is #CC79A7.
+- `personal` and `asgard` use the full window width. Use Cmd+P to pick a space, tab or agent.
 - Existing zoom, fonts, appearance, contrast and macOS shortcuts retained.
 - Native notifications are managed by the new app; old `ui.toast.delivery` has no matching setting.
 - Old onboarding and experimental pane-history switches have no equivalent and were not copied as unknown JSON fields.
@@ -45,7 +45,6 @@ After the prefix:
 | - | Split down |
 | x | Close pane |
 | z | Zoom pane |
-| b | Toggle sidebar visibility |
 | s | Settings |
 | ? | Native key help |
 | G | Native worktree dialog |

@@ -114,7 +114,7 @@ export default class Corner extends View {
           .hover(s => s.bg(t.hover)).on_click((_e, cx) => this.open(h.url, cx))
           .child(label(h.label)).child(div().flex_1().truncate().child(h.url.replace(/^https?:\/\//, ''))))));
     } else {
-      for (const [key, text] of [['c','New tab     n/p Next/previous'], ['1–9','Select tab   o Go to'], ['| / -','Split right/down'], ['hjkl','Focus pane   z Zoom   x Close'], ['N/W','New/rename space   T Rename tab'], ['y','Link hints   b Sidebar   s Settings']]) {
+      for (const [key, text] of [['c','New tab     n/p Next/previous'], ['1–9','Select tab   o Go to'], ['| / -','Split right/down'], ['hjkl','Focus pane   z Zoom   x Close'], ['N/W','New/rename space   T Rename tab'], ['y','Link hints   s Settings']]) {
         body.child(h_flex().gap(8).h(24).items_center().child(div().w(36).flex_none().text_color(t.accent).font_semibold().child(key)).child(div().truncate().child(text)));
       }
     }

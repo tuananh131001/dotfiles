@@ -36,7 +36,7 @@ function fuzzy(text, q) {
 // "vps/t7" -> "vps"; "t7" -> null (this computer).
 const machineOf = (address) => (address?.includes("/") ? address.split("/")[0] : null);
 
-// The day a space was last shown (shared "space.visited", recorded by my-spaces), as a bucket:
+// The day a space was last shown (shared "space.visited", recorded by asgard-tabs), as a bucket:
 // today, yesterday, each earlier day of this week (Mon start), last week, older, never.
 // order: 0 = newest. Returns {key, label, order}.
 const DAY_MS = 86400000;
@@ -593,7 +593,7 @@ export default class Sesh extends View {
     const out = [];
     const sp = spaces();
     if (want("space")) {
-      // Most recently shown first (recorded by my-spaces); the shown space counts as now.
+      // Most recently shown first; the shown space counts as now.
       const seen = shared("space.visited") ?? {};
       const when = (s) => (s.active ? Infinity : seen[s.id] ?? -1);
       const ordered = sp.filter((s) => this.onMachine(s.machine)).sort((a, b) => (when(b) - when(a)) || (a.index - b.index));

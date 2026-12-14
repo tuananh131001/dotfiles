@@ -21,7 +21,7 @@ const GROUPS = [
     ['G', 'worktree', 'mod.open', {name: 'worktree'}],
   ]},
   { name: 'app', items: [
-    ['y', 'link hints', 'mod.open', {name: 'personal-link-hints'}], ['b', 'sidebar', 'layout.toggle', {id: 'sidebar'}],
+    ['y', 'link hints', 'mod.open', {name: 'personal-link-hints'}],
     ['s', 'settings', 'app.settings'], ['?', 'help', 'app.help'],
   ]},
 ];

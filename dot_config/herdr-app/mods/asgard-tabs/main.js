@@ -1,7 +1,7 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, ScrollHandle } from "gpui-base";
 import { agentPill, jumpBlocked } from "./pill.js";
-import { nextCommand, notify, spaces, panes, run, openOverlay, theme, window, shared, layout, settings } from "herdr";
+import { nextCommand, notify, spaces, panes, run, openOverlay, theme, window, shared, setShared, checking, layout, settings } from "herdr";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -94,9 +94,30 @@ export default class Tabs extends View {
     localStorage.setItem("panels", JSON.stringify(this.panels));
   }
 
+  trackSpaces(all, space) {
+    if (checking()) return;
+    // Prompt only for a newly created, foreground space, not on startup or selection.
+    const isNew = space && this.seenSpaces && !this.seenSpaces.has(space.id);
+    this.seenSpaces ??= new Set();
+    for (const s of all) this.seenSpaces.add(s.id);
+    if (isNew && !space.named) {
+      openOverlay({ mod: "prompt", kind: "dialog", width: 380,
+        props: { title: "Name this space", value: space.name, hint: "Esc keeps the automatic name.",
+                 command: { name: "space.rename", args: { id: space.id } } } });
+    }
+    // Keep the sesh picker's 200 most recent visits, even across layout reloads.
+    if (!space || space.id === this.lastShown) return;
+    this.lastShown = space.id;
+    const seen = { ...shared("space.visited"), [space.id]: Date.now() };
+    const recent = Object.entries(seen).sort((a, b) => b[1] - a[1]).slice(0, 200);
+    setShared("space.visited", Object.fromEntries(recent));
+  }
+
   render() {
     const t = theme();
-    const space = spaces().find(p => p.active);
+    const all = spaces();
+    const space = all.find(p => p.active);
+    this.trackSpaces(all, space);
     const shown = space?.tabs ?? [];
     const active = shown.findIndex(tab => tab.active);
     const selected = shown[active]?.id;
@@ -130,10 +151,9 @@ export default class Tabs extends View {
         .when(c.status === "blocked" || c.status === "done", el => el.child(div().size(6).rounded(3).bg(t[c.status])))
         .when(c.active, el => el.child(div().id(`close-${c.id}`).text_color(t.dim).on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); run("tab.close", { id: c.id }); }).child(svg("mods/pane/close.svg").size(12))));
     };
-    const root = layout(), sidebar = find(root, "sidebar"), w = window();
-    // Old saved rails and a dragged-narrow sidebar can be smaller than the window buttons.
+    const root = layout(), w = window();
     const lightsPadding = w?.platform === "macos" && w.titlebar === "none" && !w.fullscreen && root?.traffic_lights
-      ? Math.max(10, (root.traffic_lights[0] + 64) / settings().zoom - (sidebar?.hidden ? 0 : sidebar?.size?.px ?? 0))
+      ? Math.max(10, (root.traffic_lights[0] + 64) / settings().zoom)
       : 10;
     const pill = agentPill();
     const panel = find(root, "panel"), body = find(root, "panel-body");
