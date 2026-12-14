@@ -1,0 +1,42 @@
+{{ if index . "secrets" -}}
+#!/bin/sh
+set -eu
+{{ template "cli-path" . -}}
+{{ if and (eq .chezmoi.os "linux") (eq .chezmoi.osRelease.id "fedora") -}}
+bin="$HOME/.local/libexec"
+{{ end -}}
+case "${1:-}" in
+    --help|-h|version|completion) exec "$bin/fj" "$@" ;;
+esac
+
+# fj 0.7 reads keys.json, not an environment variable. Scope it to this call.
+token=${FJ_TOKEN:-${FORGEJO_TOKEN:-}}
+if [ -z "$token" ]; then
+    token=$(op read 'op://{{ .opVault }}/Forgejo/token')
+fi
+unset FJ_TOKEN FORGEJO_TOKEN
+umask 077
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
+{{ if eq .chezmoi.os "darwin" -}}
+# On macOS the Rust directories crate ignores XDG_DATA_HOME.
+ln -s "$HOME/.gitconfig" "$tmp/.gitconfig"
+mkdir -p "$tmp/.config"
+ln -s "$HOME/.config/git" "$tmp/.config/git"
+export HOME="$tmp"
+data="$tmp/Library/Application Support/forgejo-cli.forgejo-cli"
+{{ else -}}
+export XDG_DATA_HOME="$tmp"
+data="$tmp/forgejo-cli"
+{{ end -}}
+mkdir -p "$data"
+printf %s "$token" | jq -Rs '{
+  hosts: {"git.anhydride.dev": {type: "Application", token: .}},
+  aliases: {"git.anhydride.dev:2222": "git.anhydride.dev"},
+  default_ssh: ["git.anhydride.dev"]
+}' > "$data/keys.json"
+unset token
+export FJ_FALLBACK_HOST="${FJ_FALLBACK_HOST:-https://git.anhydride.dev}"
+"$bin/fj" "$@"
+{{ end -}}

@@ -1,0 +1,24 @@
+[user]
+	name = Anh Nguyen
+	email = tuananh131001@gmail.com
+{{- if index . "secrets" }}
+	signingkey = ~/.config/git/1password.pub
+[gpg]
+	format = ssh
+[gpg "ssh"]
+{{- if eq .chezmoi.os "darwin" }}
+	program = /Applications/1Password.app/Contents/MacOS/op-ssh-sign
+{{- else }}
+	program = /opt/1Password/op-ssh-sign
+{{- end }}
+[commit]
+	gpgsign = true
+[tag]
+	gpgsign = true
+{{- end }}
+
+# Match any remote, including a work upstream on a personal fork.
+{{- range $prefix := list "git@github.com:" "ssh://git@github.com/" "ssh://git@github.com:22/" "ssh://git@ssh.github.com:443/" "https://github.com/" "https://*@github.com/" }}
+[includeIf "hasconfig:remote.*.url:{{ $prefix }}raksul/**"]
+	path = raksul.gitconfig
+{{- end }}

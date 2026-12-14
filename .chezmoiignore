@@ -10,5 +10,9 @@
 Library
 {{ end -}}
 
+{{ if not (index . "secrets") -}}
+.config/1Password
+{{ end -}}
+
 .DS_Store
 **/.DS_Store

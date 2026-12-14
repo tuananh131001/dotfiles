@@ -72,3 +72,8 @@ alias vlc='/Applications/VLC.app/Contents/MacOS/VLC'
 
 # Added by Antigravity CLI installer
 set -gx PATH "/Users/anh.nt/.local/bin" $PATH
+
+# Keep the opt-in CLI wrappers ahead of Homebrew and mise for child processes.
+if test -x $HOME/.local/libexec/1password/gh
+    fish_add_path --path --move $HOME/.local/libexec/1password
+end

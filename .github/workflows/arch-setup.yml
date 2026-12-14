@@ -43,4 +43,7 @@ jobs:
       - name: chezmoi apply
         # `yes` answers pacman's confirmation prompt; FORCE=1 skips the
         # starship installer's /dev/tty prompt (no tty in CI).
-        run: sudo -iu tester bash -c 'yes | FORCE=1 chezmoi init --apply --verbose'
+        run: sudo -iu tester bash -c 'yes | FORCE=1 chezmoi init --promptBool "Enable 1Password=false" --apply --verbose'
+
+      - name: Test 1Password integration with dummy credentials
+        run: sudo -iu tester bash /home/tester/.local/share/chezmoi/.github/scripts/test-1password.sh

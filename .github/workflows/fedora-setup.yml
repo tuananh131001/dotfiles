@@ -45,7 +45,10 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         # `yes` answers dnf's prompt; FORCE=1 skips starship's /dev/tty prompt.
         # GITHUB_TOKEN keeps mise's GitHub release lookups under the rate limit.
-        run: sudo -iu tester env GITHUB_TOKEN="$GITHUB_TOKEN" bash -c 'yes | FORCE=1 chezmoi init --apply --verbose'
+        run: sudo -iu tester env GITHUB_TOKEN="$GITHUB_TOKEN" bash -c 'yes | FORCE=1 chezmoi init --promptBool "Enable 1Password=false" --apply --verbose'
+
+      - name: Test 1Password integration with dummy credentials
+        run: sudo -iu tester bash /home/tester/.local/share/chezmoi/.github/scripts/test-1password.sh
 
       - name: Install desktop packages (KDE apps, ghostty, fcitx5)
         run: sudo -iu tester bash -c 'yes | ~/.local/bin/install-desktop-packages.sh all'

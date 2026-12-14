@@ -1,9 +1,19 @@
-{{- $ageRecipient := promptStringOnce . "ageRecipient" "age public key (age1..., from ~/.config/chezmoi/key.txt)" -}}
-encryption = "age"
-
-[age]
-    identity = "~/.config/chezmoi/key.txt"
-    recipient = {{ $ageRecipient | quote }}
-
+{{- $secrets := promptBoolOnce . "secrets" "Enable 1Password" false -}}
 [data]
-    ageRecipient = {{ $ageRecipient | quote }}
+    secrets = {{ $secrets }}
+{{ if $secrets -}}
+{{- $vault := promptStringOnce . "opVault" "1Password vault" "Development" -}}
+{{- if not (regexMatch `^[a-zA-Z0-9_. -]+$` $vault) }}{{ fail "Invalid 1Password vault name; use its ID instead" }}{{ end }}
+    opVault = {{ $vault | quote }}
+{{ end }}
+[merge]
+    command = "nvim"
+    args = {{ `["-d", "{{ .Destination }}", "{{ .Source }}", "{{ .Target }}"]` }}
+{{ if $secrets }}
+[hooks.read-source-state.pre]
+    command = {{ joinPath .chezmoi.sourceDir ".install-1password.sh" | quote }}
+
+# The private agent-expert external is fetched before a new Fish shell starts.
+[env]
+    GIT_SSH = {{ joinPath .chezmoi.sourceDir ".git-ssh.sh" | quote }}
+{{ end -}}

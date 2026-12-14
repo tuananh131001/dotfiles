@@ -1,5 +1,6 @@
 # CLI tools
 brew "gh"
+brew "forgejo-cli"
 brew "jq"
 
 brew "sk"

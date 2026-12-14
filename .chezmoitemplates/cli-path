@@ -1,0 +1,5 @@
+{{- if eq .chezmoi.os "darwin" -}}
+bin={{ if eq .chezmoi.arch "arm64" }}/opt/homebrew{{ else }}/usr/local{{ end }}/bin
+{{ else -}}
+bin=/usr/bin
+{{ end -}}

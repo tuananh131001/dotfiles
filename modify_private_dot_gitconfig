@@ -1,0 +1,7 @@
+{{- /* chezmoi:modify-template */ -}}
+{{- /* Preserve local settings and any additional paths in the same include section. */ -}}
+{{- .chezmoi.stdin -}}
+{{- if not (contains "path = ~/.config/git/identity.gitconfig" .chezmoi.stdin) }}
+[include]
+	path = ~/.config/git/identity.gitconfig
+{{ end -}}

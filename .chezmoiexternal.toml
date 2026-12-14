@@ -1,3 +1,13 @@
+{{ if and (eq .chezmoi.os "linux") (eq .chezmoi.osRelease.id "fedora") (index . "secrets") -}}
+{{ $arm := eq .chezmoi.arch "arm64" -}}
+[".local/libexec/fj"]
+    type = "archive-file"
+    url = "https://codeberg.org/forgejo-contrib/forgejo-cli/releases/download/v0.7.0/forgejo-cli-{{ if $arm }}aarch64{{ else }}x86_64{{ end }}-linux.tar.gz"
+    path = "fj"
+    executable = true
+    checksum.sha256 = "{{ if $arm }}198987908e194704b4a350119596547bc95cd9b6518024d6d02c26f061cfce83{{ else }}6803c12eed17bfadb40ba95da2a6ab58f9b4a7dc10eabfe3512fce7e2fe6216f{{ end }}"
+{{ end -}}
+
 [".config/nvim"]
     type = "git-repo"
     url = "https://github.com/tuananh131001/nvim_config.git"
