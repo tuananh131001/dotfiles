@@ -92,8 +92,7 @@ export default class Sesh extends View {
     this.mode = SPACE_MODES.some(([m]) => m === sm) ? sm : "all";   // spaces view filter
     this.amode = AGENT_MODES.some(([m]) => m === am) ? am : "all";  // agents view filter
     this.filter = "";
-    this.at = 0;
-    this.top = 0;
+    this.reset();
     this.preview = {};
     this.marked = new Set(); // row keys marked with Ctrl+V / ⌘-click / Shift-click (spaces "s:", agents "a:")
     this.anchor = null;      // where a Shift-click range starts
@@ -280,7 +279,7 @@ export default class Sesh extends View {
   }
   machineLabel() { const m = this.machine; return m === null ? "all machines" : m === HERE ? "this computer" : m; }
 
-  reset() { this.at = 0; this.top = 0; }
+  reset() { this.at = 0; this.top = 0; this.pickMatch = true; }
 
   setQuery(v) { this.filter = v; this.input.set_value(v); this.reset(); }
 
@@ -409,6 +408,7 @@ export default class Sesh extends View {
 
   // Marked rows that still exist, in this view (spaces or agents), from the unfiltered list.
   marks() {
+    if (!this.marked.size) return [];
     const all = this.view === "agents" ? this.agentRows() : this.spaceRows();
     return all.filter((r) => this.marked.has(r.key));
   }
@@ -526,9 +526,10 @@ export default class Sesh extends View {
     const words = raw.toLowerCase().split(/\s+/).filter(Boolean);
     const at = words.filter((w) => w.startsWith("@") && w.length > 1).map((w) => w.slice(1));
     const q = words.filter((w) => !w.startsWith("@")).join("");
-    let out = this.view === "agents" ? this.agentRows() : this.spaceRows();
+    const agentView = this.view === "agents";
+    let out = agentView ? this.agentRows(q) : this.spaceRows();
     if (at.length) {
-      const mname = (r) => (r.kind === "agent" ? machineOf(r.address) : r.kind === "space" ? r.space.machine : null) ?? "local this computer";
+      const mname = (r) => (r.kind === "agent" ? (r.mkey === HERE ? null : r.mkey) : r.space.machine) ?? "local this computer";
       out = out.filter((r) => at.every((w) => fuzzy(mname(r), w)));
     }
     return this.group(out, q);
@@ -544,7 +545,7 @@ export default class Sesh extends View {
     for (const m of machinesInOrder) {
       if (!this.onMachine(m.value === HERE ? null : m.value)) continue;
       let list = by[m.value] ?? [];
-      if (q) list = list.map((r) => ({ ...r, m: fuzzy(r.label, q) ?? (r.extra && fuzzy(`${r.label} ${r.extra}`, q) ? { score: 0, hits: [] } : null) }))
+      if (q && this.view !== "agents") list = list.map((r) => ({ ...r, m: fuzzy(r.label, q) ?? (r.extra && fuzzy(`${r.label} ${r.extra}`, q) ? { score: 0, hits: [] } : null) }))
         .filter((r) => r.m).sort((a, b) => b.m.score - a.m.score);
       const folderView = this.view === "spaces" && this.mode !== "all" && this.mode !== "space";
       if (!list.length && (q || m.up || folderView)) continue;
@@ -608,39 +609,58 @@ export default class Sesh extends View {
     return out;
   }
 
-  // Agents that need you first (blocked, done), then working, then idle; newest change first in each.
-  // Sub-agents (live terminals with a parent but no pane) sit next to their parent, one level in per
-  // generation. The list is drawn bottom-up, so children go before the parent to show above it.
-  agentRows() {
-    const list = agents().filter((a) => this.onMachine(machineOf(a.address)));
-    const known = new Set(agents().map((a) => a.address));
-    const kids = {};
-    for (const t of terminals()) {
-      if (!t.parent || t.state !== "live" || known.has(t.address)) continue;
-      (kids[t.parent] ??= []).push(t);
+  // A kept helper is in agents() as well as terminals(). Use the terminal tree for
+  // placement and the agent record for pane actions, status and user-given names.
+  agentRows(q = "") {
+    const listed = new Map(agents().map((a) => [a.address, a]));
+    const live = new Map(terminals().filter((t) => t.state === "live").map((t) => [t.address, t]));
+    const kids = new Map();
+    for (const t of live.values()) {
+      if (!t.parent) continue;
+      if (!kids.has(t.parent)) kids.set(t.parent, []);
+      kids.get(t.parent).push(t.address);
     }
-    const keep = (st) => this.amode === "all" || (this.amode === "needs" ? st === "blocked" || st === "done" : st === this.amode);
-    const out = [];
-    const subs = (addr, depth, seen) => {
-      for (const t of kids[addr] ?? []) {
-        if (seen.has(t.address)) continue;
-        seen.add(t.address);
-        subs(t.address, depth + 1, seen);
-        const status = typeof t.status === "string" ? t.status : null;
-        out.push({ kind: "agent", key: `a:${t.address}`, address: t.address, depth, sub: true, status,
-          label: t.name || t.agent || t.address, extra: `${t.agent ?? ""} ${t.where ?? ""}`,
-          where: t.where ?? "", program: t.program, term: t, mkey: machineOf(t.address) ?? HERE });
+    const isRoot = (address) => {
+      const seen = new Set();
+      for (let p = live.get(address)?.parent; p; p = live.get(p)?.parent) {
+        if (listed.has(p) || seen.has(p)) return false;
+        seen.add(p);
       }
+      return true;
     };
-    const ordered = list.filter((a) => keep(a.status))
-      .sort((a, b) => (b.pinned - a.pinned) || ((RANK[a.status] ?? 4) - (RANK[b.status] ?? 4)) || (b.seq - a.seq));
-    for (const a of ordered) {
-      subs(a.address, 1, new Set());
-      const label = a.pane_name || a.title || a.program?.name || a.address;
-      out.push({ kind: "agent", key: `a:${a.address}`, address: a.address, depth: 0, status: a.status, agent: a,
-        label, extra: `${a.program?.name ?? ""} ${a.space_name} ${a.tab_name}`,
-        where: `${a.space_name} · ${a.tab_index}`, program: a.program, mkey: machineOf(a.address) ?? HERE });
-    }
+    const keep = (st) => this.amode === "all" || (this.amode === "needs" ? st === "blocked" || st === "done" : st === this.amode);
+    // Keep a matching agent's helpers, and the path to a matching helper even
+    // when its parent has a different status. Search ranks whole trees, not rows.
+    const tree = (address, parent, inherited = false) => {
+      const a = listed.get(address), t = live.get(address);
+      const program = a?.program ?? t?.program;
+      const label = a?.pane_name || (parent && (t?.name || t?.template)) || a?.title || program?.name || t?.agent || address;
+      const status = a?.status ?? (t?.status === "error" ? "blocked" : t?.status);
+      const where = a ? `${a.space_name} · ${a.tab_index}` : t?.where || address;
+      const extra = `${program?.name ?? ""} ${where} ${a?.tab_name ?? ""} ${address}`;
+      const m = q ? fuzzy(label, q) ?? (fuzzy(`${label} ${extra}`, q) ? { score: 0, hits: [] } : null) : null;
+      const matches = keep(status) && (!q || !!m);
+      const row = { kind: "agent", key: `a:${address}`, address, agent: a, label, program, status, where, m, matches,
+        sub: !!parent, parentLabel: parent?.label, mkey: parent?.mkey ?? machineOf(address) ?? HERE };
+      const visible = inherited || matches;
+      const children = (kids.get(address) ?? []).map((id) => tree(id, row, visible)).filter(Boolean);
+      if (!visible && !children.length) return null;
+      const score = q ? Math.max(matches ? m.score : -Infinity, ...children.map((c) => c.score)) : 0;
+      return { row, children, score };
+    };
+    const roots = [...listed.keys()].filter((id) => this.onMachine(machineOf(id)) && isRoot(id))
+      .map((id) => tree(id)).filter(Boolean)
+      .sort((a, b) => (b.score - a.score) || (b.row.agent.pinned - a.row.agent.pinned)
+        || ((RANK[a.row.status] ?? 4) - (RANK[b.row.status] ?? 4)) || (b.row.agent.seq - a.row.agent.seq));
+    // The picker draws bottom-up. Emit each family in reverse so the parent
+    // appears above its children, including helpers running on other machines.
+    const out = [];
+    const append = ({ row, children }, lead = "", last = true) => {
+      const prefix = row.sub ? lead + (last ? "  " : "│ ") : "";
+      for (let i = children.length - 1; i >= 0; i--) append(children[i], prefix, i === children.length - 1);
+      out.push({ ...row, guide: row.sub ? lead + (last ? "└─" : "├─") : "", childCount: children.length });
+    };
+    for (const root of roots) append(root);
     return out;
   }
 
@@ -813,10 +833,10 @@ export default class Sesh extends View {
     return [n("spaces", "space"), n("agents", "agent"), r.up || r.login ? null : r.state].filter(Boolean).join(" · ");
   }
 
-  statusTag(t, st, short) {
+  statusTag(t, st) {
     if (!st) return div().flex_none();
     const text = { blocked: "● needs you", done: "● done", working: "◐ working", idle: "○ idle" }[st] ?? `● ${st}`;
-    return div().flex_none().text_size(11).text_color(t[st] ?? t.dim).child(short ? text.slice(0, 1) : text);
+    return div().flex_none().text_size(11).text_color(t[st] ?? t.dim).child(text);
   }
 
   render(cx) {
@@ -825,6 +845,15 @@ export default class Sesh extends View {
     const agentView = this.view === "agents";
     const rows = this.rows();
     const total = rows.length;
+    // Start on the match, not the last helper displayed below it. After that,
+    // navigation can select every row, including ancestors shown for context.
+    if (this.pickMatch && rows[0]?.sub) {
+      for (let i = 0; i < total; i++) {
+        if (rows[i].matches) this.at = i;
+        if (!rows[i].sub) break;
+      }
+    }
+    this.pickMatch = false;
     this.at = Math.min(this.at, Math.max(0, total - 1));
     if (total && !this.selectable(rows[this.at])) {
       const i = rows.findIndex((r, k) => k >= this.at && this.selectable(r));
@@ -886,13 +915,14 @@ export default class Sesh extends View {
         .child(div().w(3).h(ROW - 6).flex_none().rounded(1).when(on, (d) => d.bg(t.accent)))
         .when(r.kind !== "machine", (el) => el.child(div().w(12).flex_none().text_color(t.accent).child(this.marked.has(r.key) ? "●" : "")))
         .when(r.kind === "agent", (el) => el
-          .when(r.depth > 0, (e) => e.child(div().w(r.depth * 16 - 4).flex_none().text_right().text_color(t.dim).child("└")))
+          .when(r.sub, (e) => e.child(div().flex_none().whitespace_nowrap().text_color(t.dim).child(r.guide)))
           .child(div().w(16).flex_none().flex().justify_center().text_color(t.muted)
             .child(programIcon(r.program, on ? t.foreground : t.muted) ?? ICON.agent))
           .child(this.label(t, r, on))
+          .when(r.childCount > 0, (e) => e.child(div().flex_none().text_size(11).text_color(t.accent).child(`↳ ${r.childCount}`)))
           .when(Boolean(r.agent?.pinned), (e) => e.child(div().flex_none().text_size(11).text_color(t.accent).child("")))
           .child(div().flex_none().max_w(150).truncate().text_size(11).text_color(t.dim).child(r.where))
-          .child(this.statusTag(t, r.status, r.sub)))
+          .child(this.statusTag(t, r.status)))
         .when(r.kind === "machine", (el) => el
           .child(div().w(16).flex_none().text_color(r.value === null ? t.muted : machineColor(t, r.value)).when(!r.up && !r.login, (d) => d.opacity(0.55)).child(r.icon))
           .child(r.up || r.login ? this.label(t, r, on) : this.label(t, { ...r, sub: true }, false))
@@ -960,7 +990,7 @@ export default class Sesh extends View {
       .child(kbd("^h esc", "back", () => this.closePicker(null)))
     : h_flex().gap(14).px(12).pt(4).pb(7).text_size(11).border_t(1).border_color(t.border)
       .child(kbd("tab", agentView ? "spaces" : "agents", () => this.toggleView(), true))
-      .child(kbd("↵ ␣", sel?.kind === "head" || sel?.kind === "day" ? "open" : agentView ? "focus" : "go", () => this.go(sel)))
+      .child(kbd("↵ ␣", sel?.kind === "head" || sel?.kind === "day" ? "open" : sel?.sub && !sel.agent ? "peek" : agentView ? "focus" : "go", () => this.go(sel)))
       .child(kbd("^j ^k", "move", () => {}))
       .child(kbd("^h ^l", "fold / open", () => this.fold(sel, !(sel?.kind === "head" && sel.folded)), true))
       .child(kbd("^v", "mark", () => this.mark(sel)))
@@ -981,7 +1011,7 @@ export default class Sesh extends View {
       .when(sel?.kind === "machine" || sel?.kind === "head", (el) => el.child(this.machinePreview(t, sel)))
       .when(sel?.kind === "day", (el) => el.child(this.dayPreview(t, sel)))
       .when(sel?.kind === "agent", (el) => el.child(h_flex().gap(8).text_size(12).text_color(t.muted)
-        .child(div().flex_1().truncate().child(sel.agent ? `${sel.agent.space_name} › ${sel.agent.tab_name}` : `sub-agent · ${sel.where}`))
+        .child(div().flex_1().truncate().child(sel.sub ? `sub-agent of ${sel.parentLabel} · ${sel.where}` : `${sel.agent.space_name} › ${sel.agent.tab_name}`))
         .child(this.statusTag(t, sel.status))))
       .when(sel?.kind === "space", (el) => el.child(v_flex().gap(2).children(sel.space.tabs.map((tb) =>
         h_flex().gap(8).text_size(12)
