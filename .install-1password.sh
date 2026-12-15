@@ -12,7 +12,16 @@ esac
 set --
 [ -e "$app" ] || set -- "$@" 1password
 command -v op >/dev/null 2>&1 || set -- "$@" 1password-cli
-[ "$#" -gt 0 ] || exit 0
+
+# gh keeps its token in the Secret Service; without one it falls back to plain text.
+keyring=
+if [ "$os" = Linux ]; then
+    keyring=gnome-keyring
+    for provider in gnome-keyring-daemon ksecretd kwalletd6 kwalletd5; do
+        command -v "$provider" >/dev/null 2>&1 && keyring= && break
+    done
+fi
+[ "$#" -gt 0 ] || [ -n "$keyring" ] || exit 0
 
 if [ "$os" = Darwin ]; then
     if ! command -v brew >/dev/null 2>&1; then
@@ -37,10 +46,10 @@ repo_gpgcheck=1
 gpgkey=https://downloads.1password.com/linux/keys/1password.asc
 REPO
         fi
-        sudo dnf install "$@"
+        sudo dnf install "$@" $keyring
         ;;
     arch)
-        sudo pacman -S --needed base-devel git
+        sudo pacman -S --needed base-devel git $keyring
         tmp=$(mktemp -d)
         trap 'rm -rf "$tmp"' EXIT
         curl -fsSL https://downloads.1password.com/linux/keys/1password.asc -o "$tmp/key.asc"
@@ -54,6 +63,21 @@ REPO
             git clone --no-checkout "https://aur.archlinux.org/$pkg.git" "$tmp/$pkg"
             (cd "$tmp/$pkg" && git checkout --detach "$rev" && makepkg -si --needed)
         done
+        ;;
+    debian|ubuntu)
+        list=/etc/apt/sources.list.d/1password.list
+        if [ "$#" -gt 0 ] && [ ! -f "$list" ]; then
+            # 1Password publishes the desktop app for amd64 only; arm64 gets the CLI.
+            arch=$(dpkg --print-architecture)
+            keys=/usr/share/keyrings/1password-archive-keyring.gpg
+            sudo apt-get install curl gpg
+            curl -fsSL https://downloads.1password.com/linux/keys/1password.asc |
+                sudo gpg --dearmor --yes --output "$keys"
+            echo "deb [arch=$arch signed-by=$keys] https://downloads.1password.com/linux/debian/$arch stable main" |
+                sudo tee "$list" >/dev/null
+            sudo apt-get update
+        fi
+        sudo apt-get install "$@" $keyring
         ;;
     *) echo "Unsupported 1Password distribution: $ID" >&2; exit 1 ;;
 esac

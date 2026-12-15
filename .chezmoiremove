@@ -20,3 +20,4 @@
 .config/hypr
 .config/albert
 .config/.DS_Store
+.local/libexec/1password/gh

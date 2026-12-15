@@ -1,0 +1,22 @@
+{{ if index . "secrets" -}}
+#!/bin/sh
+# Log gh in once with the 1Password token. gh keeps it in the OS credential store
+# (macOS Keychain, or the Secret Service on Linux), so later calls never prompt.
+set -eu
+command -v gh >/dev/null 2>&1 || exit 0
+unset GH_TOKEN GITHUB_TOKEN
+gh auth token --hostname github.com >/dev/null 2>&1 && exit 0
+
+warn() { printf 'gh login skipped: %s\n' "$*" >&2; exit 0; }
+token=$(op read 'op://{{ .opVault }}/GitHub/token') || warn 'could not read the GitHub token from 1Password.'
+printf '%s\n' "$token" | gh auth login --hostname github.com --git-protocol ssh --with-token ||
+    warn 'gh auth login failed.'
+unset token
+
+# Without a credential store gh silently writes the token to hosts.yml. Undo that.
+hosts="${GH_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/gh}/hosts.yml"
+if grep -q 'oauth_token:' "$hosts" 2>/dev/null; then
+    gh auth logout --hostname github.com >/dev/null 2>&1 || true
+    warn 'no system keyring, so gh stored the token in plain text; it was removed. Run inside a desktop session with gnome-keyring or KWallet unlocked, then rerun chezmoi apply.'
+fi
+{{ end -}}

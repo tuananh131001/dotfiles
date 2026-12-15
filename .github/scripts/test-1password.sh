@@ -10,7 +10,7 @@ unset GH_TOKEN GITHUB_TOKEN FJ_TOKEN FORGEJO_TOKEN GIT_CONFIG_GLOBAL
 cd "$HOME"
 src="$XDG_DATA_HOME/chezmoi"
 mkdir -p bin tmp "$src/dot_config" "$src/dot_local"
-cp -R "$root"/{.chezmoi.toml.tmpl,.chezmoiignore,.chezmoitemplates,modify_private_dot_gitconfig,run_before_setup-1password.sh.tmpl} "$src/"
+cp -R "$root"/{.chezmoi.toml.tmpl,.chezmoiignore,.chezmoitemplates,modify_private_dot_gitconfig,run_after_gh-login.sh.tmpl,run_before_setup-1password.sh.tmpl} "$src/"
 cp -R "$root/dot_config/"{git,private_1Password} "$src/dot_config/"
 cp -R "$root/dot_local/libexec" "$src/dot_local/"
 printf '%s\n' '#!/bin/sh' 'touch "$HOME/hook-ran"' > "$src/.install-1password.sh"
@@ -22,11 +22,28 @@ set -eu
 case "$1:$2" in
     'read:op://Test Vault/SSH Key/public key') cat "$HOME/test-key.pub" ;;
     'read:op://Test Vault/Forgejo/token') echo dummy-fj ;;
-    'run:--') [ "$GH_TOKEN" = 'op://Test Vault/GitHub/token' ]; shift 2; GH_TOKEN=dummy-gh exec "$@" ;;
+    'read:op://Test Vault/GitHub/token') echo dummy-gh ;;
     *) exit 1 ;;
 esac
 SH
-printf '%s\n' '#!/bin/sh' 'echo "${GH_TOKEN:-$GITHUB_TOKEN}"' > bin/gh
+# Fake gh: a file stands in for the OS keyring; GH_NO_KEYRING mimics gh's plain-text fallback.
+cat > bin/gh <<'SH'
+#!/bin/sh
+set -eu
+store="$HOME/gh-keyring" hosts="$XDG_CONFIG_HOME/gh/hosts.yml"
+case "$*" in
+    'auth token --hostname github.com') cat "$store" 2>/dev/null || cat "$hosts" ;;
+    'auth login --hostname github.com --git-protocol ssh --with-token')
+        if [ -n "${GH_NO_KEYRING:-}" ]; then
+            mkdir -p "${hosts%/*}"
+            printf 'github.com:\n    oauth_token: %s\n' "$(cat)" > "$hosts"
+        else
+            cat > "$store"
+        fi ;;
+    'auth logout --hostname github.com') rm -f "$store" "$hosts" ;;
+    *) exit 1 ;;
+esac
+SH
 cat > bin/fj <<'SH'
 #!/bin/sh
 set -eu
@@ -54,7 +71,7 @@ git config --global alias.test status
 chezmoi init --apply --promptBool 'Enable 1Password=false'
 check_merge
 [ ! -e "$agent" ]
-[ ! -e hook-ran ] && [ ! -e .config/git/1password.pub ] || exit 1
+[ ! -e hook-ran ] && [ ! -e .config/git/1password.pub ] && [ ! -e gh-keyring ] || exit 1
 [ "$(git config alias.test)" = status ]
 git init -q repo
 email() { git -C repo config user.email; }
@@ -87,9 +104,15 @@ signed_git commit --allow-empty -qm test
 signed_git tag -m test v0
 signed_git verify-commit HEAD
 signed_git verify-tag v0
+# gh is logged in once into the keyring; there is no per-call wrapper.
 wrap=$HOME/.local/libexec/1password
-[ "$("$wrap/gh" api)" = dummy-gh ]
-[ "$(GITHUB_TOKEN=override "$wrap/gh" api)" = override ]
+[ "$(<gh-keyring)" = dummy-gh ] && [ ! -e "$wrap/gh" ] || exit 1
+rm gh-keyring
+GH_NO_KEYRING=1 chezmoi apply 2>err
+grep -q 'plain text' err
+[ ! -e gh-keyring ] && [ ! -e .config/gh/hosts.yml ] || exit 1
+chezmoi apply
+[ "$(<gh-keyring)" = dummy-gh ]
 [ "$("$wrap/fj")" = dummy-fj ]
 [ "$(FJ_TOKEN=override "$wrap/fj")" = override ]
 status=0
@@ -98,7 +121,12 @@ status=0
 if compgen -G "$TMPDIR/tmp.*" >/dev/null; then exit 1; fi
 printf '%s\n' '#!/bin/sh' 'exit 1' > bin/op
 git config --global --add include.path '~/other.gitconfig'
+# Logged in already: an ordinary apply must not touch the vault.
 chezmoi apply
+rm gh-keyring
+chezmoi apply 2>err
+grep -q 'could not read' err
+[ ! -e gh-keyring ]
 [ "$(git config --get include.path)" = '~/other.gitconfig' ]
 [ "$(git config --get-all include.path | grep -c identity.gitconfig)" = 1 ]
 chezmoi init --apply --prompt --promptBool 'Enable 1Password=false'
@@ -106,4 +134,4 @@ check_merge
 [ -s "$agent" ]
 [ ! -e "$wrap/gh" ] && [ ! -e "$wrap/fj" ] || exit 1
 if git config --get commit.gpgsign; then exit 1; fi
-echo '1Password bootstrap, identity and wrapper tests passed'
+echo '1Password bootstrap, identity, gh login and wrapper tests passed'

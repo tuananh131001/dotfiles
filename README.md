@@ -49,8 +49,11 @@ On an existing machine run `chezmoi init --prompt --apply`. Choose **yes**
 and enter the vault name or ID (default `Development`). The choice persists.
 The [pre-hook](https://www.chezmoi.io/user-guide/advanced/install-your-password-manager-on-init/)
 installs missing components (Desktop and CLI) using Homebrew casks, the
-1Password RPM repository or Arch's `1password` and `1password-cli` AUR packages.
+1Password RPM or APT repository (Fedora, Debian/Ubuntu) or Arch's `1password`
+and `1password-cli` AUR packages. On Linux it also installs `gnome-keyring`
+unless a Secret Service (GNOME Keyring or KWallet) is already present.
 On macOS have Homebrew on `PATH` first. On Arch review the AUR packages before use.
+1Password ships the Debian desktop app for amd64 only.
 
 Prepare these items in the chosen vault:
 
@@ -76,13 +79,21 @@ remote (including an upstream) selects `anh.nt@raksul.com`; otherwise Git uses
 `tuananh131001@gmail.com`. Repository-local settings still take precedence.
 Only opted-in machines automatically sign commits and tags through 1Password.
 
+When `gh` has no stored login, `chezmoi apply` reads `GitHub/token` once and
+runs `gh auth login --with-token`. `gh` keeps the token in the macOS Keychain or
+the Linux Secret Service, so later `gh` calls never prompt 1Password. Any process
+running as you can read it with `gh auth token`, so prefer a fine-grained token
+with an expiry. On Linux the keyring must be unlocked in your desktop session
+(GNOME and KDE do this at login; other sessions need `pam_gnome_keyring`). If
+`gh` can only store the token in plain text, the login is undone with a warning.
+After rotating the token, run `gh auth logout` and then `chezmoi apply`.
+
 Restart Fish after applying. It prepends `~/.local/libexec/1password` to `PATH`
-for `gh`, `fj` and child processes; prepend it manually in other shells.
-`gh` uses `op run` unless `GH_TOKEN` or `GITHUB_TOKEN` is supplied. `fj` uses
+for `fj` and child processes; prepend it manually in other shells. `fj` uses
 `FJ_TOKEN`, `FORGEJO_TOKEN` or `op read`, in that order. Because `fj` 0.7 needs
 `keys.json`, its wrapper creates a private temporary directory per invocation
 and removes it on exit. On macOS this temporarily replaces `HOME` for `fj`.
-Neither wrapper migrates or removes credentials from previous CLI logins.
+The wrapper does not migrate or remove credentials from previous CLI logins.
 
 ```bash
 git config --get user.email   # inside the repo to check
@@ -91,6 +102,6 @@ fj -H git.anhydride.dev whoami
 ```
 
 To disable, rerun `chezmoi init --prompt --apply` and choose **no**. This
-removes the wrappers and managed signing settings. It leaves installed apps and
+removes the `fj` wrapper and managed signing settings but keeps the `gh` login. It leaves installed apps and
 any existing SSH agent configuration in place.
 Browser sessions are machine-local; sign in separately on each machine.

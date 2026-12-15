@@ -1,4 +1,4 @@
-{{ if and (eq .chezmoi.os "linux") (ne .chezmoi.osRelease.id "fedora") -}}
+{{ if and (eq .chezmoi.os "linux") (or (eq .chezmoi.osRelease.id "arch") (regexMatch "(^| )arch( |$)" (index .chezmoi.osRelease "idLike" | default ""))) -}}
   #!/bin/bash
   set -e
 
