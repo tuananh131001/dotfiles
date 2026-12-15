@@ -9,12 +9,17 @@ case "${1:-}" in
     --help|-h|version|completion) exec "$bin/fj" "$@" ;;
 esac
 
-# fj 0.7 reads keys.json, not an environment variable. Scope it to this call.
+# chezmoi apply stores the token in the OS keyring once, so this never prompts 1Password.
+{{ template "fj-keyring" . -}}
 token=${FJ_TOKEN:-${FORGEJO_TOKEN:-}}
+[ -n "$token" ] || token=$(fj_token_lookup) || token=
 if [ -z "$token" ]; then
-    token=$(op read 'op://{{ .opVault }}/Forgejo/token')
+    echo 'fj: no Forgejo token in the OS keyring. Run chezmoi apply, or set FJ_TOKEN.' >&2
+    exit 1
 fi
 unset FJ_TOKEN FORGEJO_TOKEN
+
+# fj 0.7 reads keys.json, not an environment variable. Scope it to this call.
 umask 077
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT

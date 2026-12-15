@@ -1,0 +1,14 @@
+{{ if index . "secrets" -}}
+#!/bin/sh
+# Store the Forgejo token once in the OS credential store (macOS Keychain, or the
+# Secret Service on Linux), so the fj wrapper never prompts 1Password.
+set -eu
+{{ template "fj-keyring" . -}}
+[ -n "$(fj_token_lookup || true)" ] && exit 0
+
+warn() { printf 'fj token skipped: %s\n' "$*" >&2; exit 0; }
+token=$(op read 'op://{{ .opVault }}/Forgejo/token') || warn 'could not read the Forgejo token from 1Password.'
+fj_token_store "$token" && [ "$(fj_token_lookup || true)" = "$token" ] ||
+    warn 'could not save it in the OS keyring. Run inside a desktop session with gnome-keyring or KWallet unlocked, then rerun chezmoi apply.'
+unset token
+{{ end -}}

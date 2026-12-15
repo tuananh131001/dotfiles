@@ -88,12 +88,22 @@ with an expiry. On Linux the keyring must be unlocked in your desktop session
 `gh` can only store the token in plain text, the login is undone with a warning.
 After rotating the token, run `gh auth logout` and then `chezmoi apply`.
 
+`fj` works the same way. When the OS credential store has no Forgejo token,
+`chezmoi apply` reads `Forgejo/token` once and saves it as `fj-token` for
+`git.anhydride.dev`. On macOS it goes in the Keychain through `security`; on
+Linux it goes in the Secret Service through `secret-tool`, which the 1Password
+pre-hook installs when it is missing. If the token cannot be saved, the apply
+warns and continues. After rotating the token, delete the stored copy
+(`security delete-generic-password -s fj-token` or
+`secret-tool clear service fj-token`) and run `chezmoi apply`.
+
 Restart Fish after applying. It prepends `~/.local/libexec/1password` to `PATH`
-for `fj` and child processes; prepend it manually in other shells. `fj` uses
-`FJ_TOKEN`, `FORGEJO_TOKEN` or `op read`, in that order. Because `fj` 0.7 needs
-`keys.json`, its wrapper creates a private temporary directory per invocation
-and removes it on exit. On macOS this temporarily replaces `HOME` for `fj`.
-The wrapper does not migrate or remove credentials from previous CLI logins.
+for `fj` and child processes; prepend it manually in other shells. The `fj`
+wrapper uses `FJ_TOKEN`, `FORGEJO_TOKEN` or the stored token, in that order,
+and never calls 1Password. Because `fj` 0.7 needs `keys.json`, the wrapper
+creates a private temporary directory per invocation and removes it on exit.
+On macOS this temporarily replaces `HOME` for `fj`. The wrapper does not
+migrate or remove credentials from previous CLI logins.
 
 ```bash
 git config --get user.email   # inside the repo to check
@@ -102,6 +112,6 @@ fj -H git.anhydride.dev whoami
 ```
 
 To disable, rerun `chezmoi init --prompt --apply` and choose **no**. This
-removes the `fj` wrapper and managed signing settings but keeps the `gh` login. It leaves installed apps and
+removes the `fj` wrapper and managed signing settings but keeps the stored `gh` and `fj` tokens. It leaves installed apps and
 any existing SSH agent configuration in place.
 Browser sessions are machine-local; sign in separately on each machine.

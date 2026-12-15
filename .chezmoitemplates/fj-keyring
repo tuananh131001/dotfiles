@@ -1,0 +1,13 @@
+{{- /* The Forgejo token lives in the OS credential store: the macOS Keychain or the Linux Secret Service. */ -}}
+{{ if eq .chezmoi.os "darwin" -}}
+fj_token_lookup() { security find-generic-password -s fj-token -a git.anhydride.dev -w 2>/dev/null; }
+# security -i reads the command from stdin, so the token never appears in argv.
+fj_token_store() {
+    printf 'add-generic-password -U -s fj-token -a git.anhydride.dev -l "Forgejo token (fj)" -w "%s"\n' "$1" | security -i
+}
+{{ else -}}
+fj_token_lookup() { secret-tool lookup service fj-token account git.anhydride.dev 2>/dev/null; }
+fj_token_store() {
+    printf %s "$1" | secret-tool store --label='Forgejo token (fj)' service fj-token account git.anhydride.dev
+}
+{{ end -}}

@@ -10,7 +10,7 @@ unset GH_TOKEN GITHUB_TOKEN FJ_TOKEN FORGEJO_TOKEN GIT_CONFIG_GLOBAL
 cd "$HOME"
 src="$XDG_DATA_HOME/chezmoi"
 mkdir -p bin tmp "$src/dot_config" "$src/dot_local"
-cp -R "$root"/{.chezmoi.toml.tmpl,.chezmoiignore,.chezmoitemplates,modify_private_dot_gitconfig,run_after_gh-login.sh.tmpl,run_before_setup-1password.sh.tmpl} "$src/"
+cp -R "$root"/{.chezmoi.toml.tmpl,.chezmoiignore,.chezmoitemplates,modify_private_dot_gitconfig,run_after_fj-token.sh.tmpl,run_after_gh-login.sh.tmpl,run_before_setup-1password.sh.tmpl} "$src/"
 cp -R "$root/dot_config/"{git,private_1Password} "$src/dot_config/"
 cp -R "$root/dot_local/libexec" "$src/dot_local/"
 printf '%s\n' '#!/bin/sh' 'touch "$HOME/hook-ran"' > "$src/.install-1password.sh"
@@ -44,6 +44,28 @@ case "$*" in
     *) exit 1 ;;
 esac
 SH
+# Fake keyring CLIs: a file stands in for the macOS Keychain and the Secret Service.
+# FJ_NO_KEYRING makes storing fail, like a locked or missing Secret Service.
+cat > bin/security <<'SH'
+#!/bin/sh
+set -eu
+store="$HOME/fj-keyring"
+case "$1" in
+    find-generic-password) [ -s "$store" ] && cat "$store" ;;
+    -i) [ -z "${FJ_NO_KEYRING:-}" ] && sed -n 's/^add-generic-password .* -w "\(.*\)"$/\1/p' > "$store" ;;
+    *) exit 1 ;;
+esac
+SH
+cat > bin/secret-tool <<'SH'
+#!/bin/sh
+set -eu
+store="$HOME/fj-keyring"
+case "$1" in
+    lookup) [ -s "$store" ] && cat "$store" ;;
+    store) [ -z "${FJ_NO_KEYRING:-}" ] && cat > "$store" ;;
+    *) exit 1 ;;
+esac
+SH
 cat > bin/fj <<'SH'
 #!/bin/sh
 set -eu
@@ -71,7 +93,7 @@ git config --global alias.test status
 chezmoi init --apply --promptBool 'Enable 1Password=false'
 check_merge
 [ ! -e "$agent" ]
-[ ! -e hook-ran ] && [ ! -e .config/git/1password.pub ] && [ ! -e gh-keyring ] || exit 1
+[ ! -e hook-ran ] && [ ! -e .config/git/1password.pub ] && [ ! -e gh-keyring ] && [ ! -e fj-keyring ] || exit 1
 [ "$(git config alias.test)" = status ]
 git init -q repo
 email() { git -C repo config user.email; }
@@ -113,6 +135,14 @@ grep -q 'plain text' err
 [ ! -e gh-keyring ] && [ ! -e .config/gh/hosts.yml ] || exit 1
 chezmoi apply
 [ "$(<gh-keyring)" = dummy-gh ]
+# The fj token is stored in the keyring once; the wrapper reads it from there.
+[ "$(<fj-keyring)" = dummy-fj ]
+rm fj-keyring
+FJ_NO_KEYRING=1 chezmoi apply 2>err
+grep -q 'could not save' err
+[ ! -s fj-keyring ]
+chezmoi apply
+[ "$(<fj-keyring)" = dummy-fj ]
 [ "$("$wrap/fj")" = dummy-fj ]
 [ "$(FJ_TOKEN=override "$wrap/fj")" = override ]
 status=0
@@ -123,10 +153,15 @@ printf '%s\n' '#!/bin/sh' 'exit 1' > bin/op
 git config --global --add include.path '~/other.gitconfig'
 # Logged in already: an ordinary apply must not touch the vault.
 chezmoi apply
-rm gh-keyring
+[ "$("$wrap/fj")" = dummy-fj ]
+rm gh-keyring fj-keyring
 chezmoi apply 2>err
-grep -q 'could not read' err
-[ ! -e gh-keyring ]
+grep -q 'could not read the GitHub' err
+grep -q 'could not read the Forgejo' err
+[ ! -e gh-keyring ] && [ ! -e fj-keyring ] || exit 1
+if "$wrap/fj" 2>err; then exit 1; fi
+grep -q 'no Forgejo token' err
+[ "$(FJ_TOKEN=override "$wrap/fj")" = override ]
 [ "$(git config --get include.path)" = '~/other.gitconfig' ]
 [ "$(git config --get-all include.path | grep -c identity.gitconfig)" = 1 ]
 chezmoi init --apply --prompt --promptBool 'Enable 1Password=false'
@@ -134,4 +169,4 @@ check_merge
 [ -s "$agent" ]
 [ ! -e "$wrap/gh" ] && [ ! -e "$wrap/fj" ] || exit 1
 if git config --get commit.gpgsign; then exit 1; fi
-echo '1Password bootstrap, identity, gh login and wrapper tests passed'
+echo '1Password bootstrap, identity, gh and fj keyring and wrapper tests passed'

@@ -13,15 +13,17 @@ set --
 [ -e "$app" ] || set -- "$@" 1password
 command -v op >/dev/null 2>&1 || set -- "$@" 1password-cli
 
-# gh keeps its token in the Secret Service; without one it falls back to plain text.
-keyring=
+# gh and the fj wrapper keep their tokens in the Secret Service; without one gh
+# falls back to plain text. The fj token is stored and read with secret-tool.
+keyring= secret=
 if [ "$os" = Linux ]; then
     keyring=gnome-keyring
     for provider in gnome-keyring-daemon ksecretd kwalletd6 kwalletd5; do
         command -v "$provider" >/dev/null 2>&1 && keyring= && break
     done
+    command -v secret-tool >/dev/null 2>&1 || secret=libsecret
 fi
-[ "$#" -gt 0 ] || [ -n "$keyring" ] || exit 0
+[ "$#" -gt 0 ] || [ -n "$keyring$secret" ] || exit 0
 
 if [ "$os" = Darwin ]; then
     if ! command -v brew >/dev/null 2>&1; then
@@ -46,10 +48,10 @@ repo_gpgcheck=1
 gpgkey=https://downloads.1password.com/linux/keys/1password.asc
 REPO
         fi
-        sudo dnf install "$@" $keyring
+        sudo dnf install "$@" $keyring $secret
         ;;
     arch)
-        sudo pacman -S --needed base-devel git $keyring
+        sudo pacman -S --needed base-devel git $keyring $secret
         tmp=$(mktemp -d)
         trap 'rm -rf "$tmp"' EXIT
         curl -fsSL https://downloads.1password.com/linux/keys/1password.asc -o "$tmp/key.asc"
@@ -77,7 +79,7 @@ REPO
                 sudo tee "$list" >/dev/null
             sudo apt-get update
         fi
-        sudo apt-get install "$@" $keyring
+        sudo apt-get install "$@" $keyring ${secret:+libsecret-tools}
         ;;
     *) echo "Unsupported 1Password distribution: $ID" >&2; exit 1 ;;
 esac
