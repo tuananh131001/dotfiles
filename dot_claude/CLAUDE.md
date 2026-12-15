@@ -1,3 +1,4 @@
 - Use `agent-browser` for browser automation. Before the first use, run `agent-browser skills get core` and follow it.
 - Chezmoi dotfiles (`~/.local/share/chezmoi`): always work, commit and push on `main`. Don't create or switch to feature branches there; if it's on another branch, merge it into `main` first.
 - Backlog: before creating a Backlog issue, show me the full draft (title, fields, description) and wait for my approval.
+- Hankoya tasks: when I ask you to create a PR, make two PRs, one to `stg` and one to production (`main`), each from its own branch, titled with a `[STG]` or `[PROD]` prefix. Skip this only if I say otherwise.
