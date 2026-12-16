@@ -97,6 +97,14 @@ warns and continues. After rotating the token, delete the stored copy
 (`security delete-generic-password -s fj-token` or
 `secret-tool clear service fj-token`) and run `chezmoi apply`.
 
+The Brave Search API key follows the same pattern. When the OS credential
+store has no `brave-api-key` entry, `chezmoi apply` reads
+`BRAVE_API_KEY/credential` once and stores it there. Interactive Fish shells
+export `BRAVE_API_KEY` from the keyring and never call 1Password, so new terminal
+panes do not prompt. After rotating the key, delete the stored copy
+(`security delete-generic-password -s brave-api-key` or
+`secret-tool clear service brave-api-key`) and run `chezmoi apply`.
+
 Restart Fish after applying. It prepends `~/.local/libexec/1password` to `PATH`
 for `fj` and child processes; prepend it manually in other shells. The `fj`
 wrapper uses `FJ_TOKEN`, `FORGEJO_TOKEN` or the stored token, in that order,

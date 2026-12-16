@@ -1,0 +1,13 @@
+{{- /* The Brave Search API key lives in the OS credential store: the macOS Keychain or the Linux Secret Service. */ -}}
+{{ if eq .chezmoi.os "darwin" -}}
+brave_key_lookup() { security find-generic-password -s brave-api-key -w 2>/dev/null; }
+# security -i reads the command from stdin, so the key never appears in argv.
+brave_key_store() {
+    printf 'add-generic-password -U -s brave-api-key -a brave -l "Brave Search API key" -w "%s"\n' "$1" | security -i
+}
+{{ else -}}
+brave_key_lookup() { secret-tool lookup service brave-api-key 2>/dev/null; }
+brave_key_store() {
+    printf %s "$1" | secret-tool store --label='Brave Search API key' service brave-api-key
+}
+{{ end -}}

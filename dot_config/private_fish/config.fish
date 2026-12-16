@@ -1,5 +1,13 @@
-if status is-interactive
-    # Commands to run in interactive sessions can go here
+# Brave Search API key from the OS keyring (stored once by chezmoi apply). Never
+# call 1Password here: each new terminal session would prompt for approval.
+if status is-interactive; and not set -q BRAVE_API_KEY[1]
+    set -l brave_key
+    if command -q security
+        set brave_key (security find-generic-password -s brave-api-key -w 2>/dev/null)
+    else if command -q secret-tool
+        set brave_key (secret-tool lookup service brave-api-key 2>/dev/null)
+    end
+    test -n "$brave_key"; and set -gx BRAVE_API_KEY $brave_key
 end
 __cached_init starship init fish --print-full-init
 __cached_init zoxide init fish

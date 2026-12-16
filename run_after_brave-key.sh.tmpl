@@ -1,0 +1,14 @@
+{{ if index . "secrets" -}}
+#!/bin/sh
+# Store the Brave Search API key once in the OS credential store (macOS Keychain,
+# or the Secret Service on Linux), so starting a Fish shell never prompts 1Password.
+set -eu
+{{ template "brave-keyring" . -}}
+[ -n "$(brave_key_lookup || true)" ] && exit 0
+
+warn() { printf 'Brave API key skipped: %s\n' "$*" >&2; exit 0; }
+key=$(op read 'op://{{ .opVault }}/BRAVE_API_KEY/credential') || warn 'could not read the Brave API key from 1Password.'
+brave_key_store "$key" && [ "$(brave_key_lookup || true)" = "$key" ] ||
+    warn 'could not save it in the OS keyring. Run inside a desktop session with gnome-keyring or KWallet unlocked, then rerun chezmoi apply.'
+unset key
+{{ end -}}
