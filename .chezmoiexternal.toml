@@ -30,3 +30,10 @@
     refreshPeriod = "1h"
     [".local/share/agent-expert".pull]
         args = ["--ff-only"]
+
+[".pi"]
+    type = "git-repo"
+    url = "ssh://git@git.anhydride.dev:2222/anhnt/.pi.git"
+    refreshPeriod = "1h"
+    [".pi".pull]
+        args = ["--ff-only"]
