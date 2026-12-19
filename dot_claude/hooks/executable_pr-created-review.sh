@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # PostToolUse(Bash) hook: after Claude creates a GitHub (gh) or Forgejo (fj) PR,
 # tell Claude to run the armin-pr-review skill and post the review on that PR.
+# Pi has a port of this hook in the .pi external (~/.pi/agent/extensions/pr-created-review.ts);
+# keep the command matching and the message in step with it.
 set -euo pipefail
 
 input="$(cat)"
