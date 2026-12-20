@@ -13,8 +13,10 @@
 # the API request to the last content block being written (includes time to first token)
 tps=""
 if [ -n "$transcript" ] && [ -f "$transcript" ]; then
-  tps=$(tail -n 400 "$transcript" | jaq -nRr '
-    def t: .timestamp | capture("^(?<s>[^.Z]+)(\\.(?<ms>[0-9]+))?Z$") | ((.s + "Z") | fromdateiso8601) + ("0." + (.ms // "0") | tonumber);
+  # Parse only the end of the transcript: the last 256 KB, or the last 400 lines when
+  # a large tool result pushes the last response out of that window
+  tps_of() { jaq -nRr '
+    def t: .timestamp | (.[0:19] + "Z" | fromdateiso8601) + ((.[20:23] | tonumber? // 0) / 1000);
     [inputs | fromjson? | select(.type == "assistant" or .type == "api-request")] as $e
     | ($e | map(select(.type == "assistant" and .message.id != null)) | last) as $last
     | if $last == null then empty else
@@ -24,7 +26,9 @@ if [ -n "$transcript" ] && [ -f "$transcript" ]; then
         | ($m | last | t) as $end
         | ([$e[] | select(.type == "api-request") | t | select(. <= $first)] | max) as $start
         | if $start != null and $end > $start then ($out / ($end - $start) | floor) else empty end
-      end' 2>/dev/null)
+      end' 2>/dev/null; }
+  tps=$(tail -c 262144 "$transcript" | tps_of)
+  [ -z "$tps" ] && tps=$(tail -n 400 "$transcript" | tps_of)
 fi
 
 fmt=$(awk -v t="$tokens" 'BEGIN{ if (t>=1000000) printf "%.1fM", t/1000000; else if (t>=1000) printf "%.1fk", t/1000; else printf "%d", t }')
