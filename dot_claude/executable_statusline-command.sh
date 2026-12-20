@@ -6,7 +6,26 @@
   read -r tokens
   read -r five_pct
   read -r five_reset
-} < <(jaq -r '.model.display_name, (.effort.level // ""), (.context_window.used_percentage // ""), (.context_window.total_input_tokens // 0), (.rate_limits.five_hour.used_percentage // ""), (.rate_limits.five_hour.resets_at // "")')
+  read -r transcript
+} < <(jaq -r '.model.display_name, (.effort.level // ""), (.context_window.used_percentage // ""), (.context_window.total_input_tokens // 0), (.rate_limits.five_hour.used_percentage // ""), (.rate_limits.five_hour.resets_at // ""), (.transcript_path // "")')
+
+# Output speed of the last model response: its output tokens over the time from
+# the API request to the last content block being written (includes time to first token)
+tps=""
+if [ -n "$transcript" ] && [ -f "$transcript" ]; then
+  tps=$(tail -n 400 "$transcript" | jaq -nRr '
+    def t: .timestamp | capture("^(?<s>[^.Z]+)(\\.(?<ms>[0-9]+))?Z$") | ((.s + "Z") | fromdateiso8601) + ("0." + (.ms // "0") | tonumber);
+    [inputs | fromjson? | select(.type == "assistant" or .type == "api-request")] as $e
+    | ($e | map(select(.type == "assistant" and .message.id != null)) | last) as $last
+    | if $last == null then empty else
+        ($e | map(select(.type == "assistant" and .message.id == $last.message.id))) as $m
+        | ($m | map(.message.usage.output_tokens // 0) | max) as $out
+        | ($m[0] | t) as $first
+        | ($m | last | t) as $end
+        | ([$e[] | select(.type == "api-request") | t | select(. <= $first)] | max) as $start
+        | if $start != null and $end > $start then ($out / ($end - $start) | floor) else empty end
+      end' 2>/dev/null)
+fi
 
 fmt=$(awk -v t="$tokens" 'BEGIN{ if (t>=1000000) printf "%.1fM", t/1000000; else if (t>=1000) printf "%.1fk", t/1000; else printf "%d", t }')
 
@@ -35,6 +54,7 @@ if [ -n "$effort" ]; then
 fi
 
 left_part=$(printf '\033[1;36m%s\033[0m%s \033[2m|\033[0m \033[35m%s\033[0m %s(%s%%)\033[0m' "$model" "$eff" "$fmt" "$pc" "$p")
+[ -n "$tps" ] && left_part+=$(printf ' \033[2m|\033[0m \033[34m%s tok/s\033[0m' "$tps")
 right_part=""
 
 # 5-hour session usage (only present for Claude.ai subscribers, after first API response)
