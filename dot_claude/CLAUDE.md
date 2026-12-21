@@ -4,3 +4,4 @@
 - Backlog: before creating a Backlog issue, show me the full draft (title, fields, description) and wait for my approval.
 - Hankoya tasks: when I ask you to create a PR, make two PRs, one to `stg` and one to production (`main`), each from its own branch, titled with a `[STG]` or `[PROD]` prefix. Skip this only if I say otherwise.
 - Code comments: always write them in English, whatever language the project or its existing comments use.
+- Docker / OrbStack: before starting a task that uses them, clean up unused containers left over from finished projects. Look at what each one is first, and leave containers of active work running.
