@@ -21,3 +21,4 @@
 .config/albert
 .config/.DS_Store
 .local/libexec/1password/gh
+.hammerspoon

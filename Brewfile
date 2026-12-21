@@ -27,4 +27,3 @@ brew "switchaudio-osx"
 # Cash Apps
 cask "font-geist-mono-nerd-font"
 cask "shottr"
-cask "hammerspoon"
