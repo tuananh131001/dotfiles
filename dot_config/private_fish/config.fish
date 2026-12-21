@@ -15,15 +15,23 @@ __cached_init zoxide init fish
 set -x EDITOR ~/.local/share/bob/nvim-bin/nvim
 set -x VISUAL ~/.local/share/bob/nvim-bin/nvim
 
-# SSH agent: a forwarded one (stable link kept by ~/.ssh/rc on ssh login, e.g. in
-# the Tart VM) wins; otherwise 1Password's (macOS or Linux path, where it exists)
+# SSH agent: a forwarded one wins: the one sshd just handed this login, else the
+# stable link ~/.ssh/rc keeps (e.g. in the Tart VM); otherwise 1Password's (macOS
+# or Linux path, where it exists). Keeping sshd's own socket matters because sshd
+# runs ~/.ssh/rc through fish, and rc must see it to relink ~/.ssh/agent.sock.
 set -l op_sock "$HOME/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock"
 test -S $op_sock; or set op_sock $HOME/.1password/agent.sock
-if test -S $HOME/.ssh/agent.sock
+if set -q SSH_CONNECTION; and test -S "$SSH_AUTH_SOCK"; and test "$SSH_AUTH_SOCK" != "$op_sock"
+    set -x SSH_AUTH_SOCK $SSH_AUTH_SOCK
+else if test -S $HOME/.ssh/agent.sock
     set -x SSH_AUTH_SOCK $HOME/.ssh/agent.sock
 else if test -S $op_sock
     set -x SSH_AUTH_SOCK $op_sock
 end
+
+# Over SSH nobody can approve the 1Password app's unlock prompt, so op signs in
+# with the account password instead: `op signin | source`.
+set -q SSH_CONNECTION; and set -gx OP_BIOMETRIC_UNLOCK_ENABLED false
 
 fish_add_path /usr/local/mysql/bin/
 fish_add_path /Users/anh.nt/.cargo/bin
