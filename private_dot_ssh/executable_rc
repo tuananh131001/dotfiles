@@ -1,0 +1,7 @@
+#!/bin/sh
+# sshd runs this on every login. Link a forwarded agent to a stable path:
+# config.fish and .git-ssh.sh prefer ~/.ssh/agent.sock over the local 1Password
+# agent, whose approval prompt nobody can answer over SSH.
+if [ -S "$SSH_AUTH_SOCK" ] && [ "$SSH_AUTH_SOCK" != "$HOME/.ssh/agent.sock" ]; then
+    ln -sfn "$SSH_AUTH_SOCK" "$HOME/.ssh/agent.sock"
+fi
