@@ -6,3 +6,6 @@
 - Hankoya tasks: when I ask you to create a PR, make two PRs, one to `stg` and one to production (`main`), each from its own branch, titled with a `[STG]` or `[PROD]` prefix. Skip this only if I say otherwise.
 - Code comments: always write them in English, whatever language the project or its existing comments use.
 - Docker / OrbStack: before starting a task that uses them, clean up unused containers left over from finished projects. Look at what each one is first, and leave containers of active work running.
+- Tart VMs: always use the existing `tahoe-xcode` VM. Never create, clone or pull another VM unless I ask for it, even if a skill suggests cloning.
+  - Only one agent may use the VM at a time. Before starting, check that no other agent is using it (`tart list` state, `tart run` processes, `hc ls`). If one is, stop and ask me what to do.
+  - Clean up the VM before starting work: close open windows and tabs, and quit apps left over from finished work.
