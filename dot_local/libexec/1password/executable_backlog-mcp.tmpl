@@ -1,0 +1,14 @@
+{{ if index . "secrets" -}}
+#!/bin/sh
+# Start the Backlog MCP server with the API key from the OS keyring. It never
+# prompts 1Password. BACKLOG_DOMAIN comes from the MCP client config.
+set -eu
+{{ template "backlog-keyring" . -}}
+BACKLOG_API_KEY=$(backlog_key_lookup) || BACKLOG_API_KEY=
+if [ -z "$BACKLOG_API_KEY" ]; then
+    echo 'backlog-mcp: no Backlog API key in the OS keyring. Run chezmoi apply.' >&2
+    exit 1
+fi
+export BACKLOG_API_KEY
+exec npx -y backlog-mcp-server "$@"
+{{ end -}}

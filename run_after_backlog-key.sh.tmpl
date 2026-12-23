@@ -1,0 +1,14 @@
+{{ if index . "secrets" -}}
+#!/bin/sh
+# Store the Backlog API key once in the OS credential store (macOS Keychain, or the
+# Secret Service on Linux), so starting the Backlog MCP server never prompts 1Password.
+set -eu
+{{ template "backlog-keyring" . -}}
+[ -n "$(backlog_key_lookup || true)" ] && exit 0
+
+warn() { printf 'Backlog API key skipped: %s\n' "$*" >&2; exit 0; }
+key=$(op read 'op://Work/EI_BACKLOG_TOKEN/credential') || warn 'could not read the Backlog API key from 1Password.'
+backlog_key_store "$key" && [ "$(backlog_key_lookup || true)" = "$key" ] ||
+    warn 'could not save it in the OS keyring. Run inside a desktop session with gnome-keyring or KWallet unlocked, then rerun chezmoi apply.'
+unset key
+{{ end -}}

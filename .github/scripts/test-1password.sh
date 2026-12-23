@@ -10,7 +10,7 @@ unset GH_TOKEN GITHUB_TOKEN FJ_TOKEN FORGEJO_TOKEN GIT_CONFIG_GLOBAL
 cd "$HOME"
 src="$XDG_DATA_HOME/chezmoi"
 mkdir -p bin tmp "$src/dot_config" "$src/dot_local"
-cp -R "$root"/{.chezmoi.toml.tmpl,.chezmoiignore,.chezmoitemplates,modify_private_dot_gitconfig,run_after_fj-token.sh.tmpl,run_after_gh-login.sh.tmpl,run_before_setup-1password.sh.tmpl} "$src/"
+cp -R "$root"/{.chezmoi.toml.tmpl,.chezmoiignore,.chezmoitemplates,modify_private_dot_gitconfig,run_after_backlog-key.sh.tmpl,run_after_fj-token.sh.tmpl,run_after_gh-login.sh.tmpl,run_before_setup-1password.sh.tmpl} "$src/"
 cp -R "$root/dot_config/"{git,private_1Password} "$src/dot_config/"
 cp -R "$root/dot_local/libexec" "$src/dot_local/"
 printf '%s\n' '#!/bin/sh' 'touch "$HOME/hook-ran"' > "$src/.install-1password.sh"
@@ -23,6 +23,7 @@ case "$1:$2" in
     'read:op://Test Vault/SSH Key/public key') cat "$HOME/test-key.pub" ;;
     'read:op://Test Vault/Forgejo/token') echo dummy-fj ;;
     'read:op://Test Vault/GitHub/token') echo dummy-gh ;;
+    'read:op://Work/EI_BACKLOG_TOKEN/credential') echo dummy-backlog ;;
     *) exit 1 ;;
 esac
 SH
@@ -50,9 +51,13 @@ cat > bin/security <<'SH'
 #!/bin/sh
 set -eu
 store="$HOME/fj-keyring"
+case "$*" in *backlog-api-key*) store="$HOME/backlog-keyring" ;; esac
 case "$1" in
     find-generic-password) [ -s "$store" ] && cat "$store" ;;
-    -i) [ -z "${FJ_NO_KEYRING:-}" ] && sed -n 's/^add-generic-password .* -w "\(.*\)"$/\1/p' > "$store" ;;
+    -i)
+        line=$(cat)
+        case "$line" in *backlog-api-key*) store="$HOME/backlog-keyring" ;; esac
+        [ -z "${FJ_NO_KEYRING:-}" ] && printf '%s\n' "$line" | sed -n 's/^add-generic-password .* -w "\(.*\)"$/\1/p' > "$store" ;;
     *) exit 1 ;;
 esac
 SH
@@ -60,6 +65,7 @@ cat > bin/secret-tool <<'SH'
 #!/bin/sh
 set -eu
 store="$HOME/fj-keyring"
+case "$*" in *backlog-api-key*) store="$HOME/backlog-keyring" ;; esac
 case "$1" in
     lookup) [ -s "$store" ] && cat "$store" ;;
     store) [ -z "${FJ_NO_KEYRING:-}" ] && cat > "$store" ;;
@@ -75,6 +81,11 @@ case "$(uname)" in
 esac
 jq -r '.hosts["git.anhydride.dev"].token' "$data/keys.json"
 exit "${1:-0}"
+SH
+# Fake npx: show what the Backlog MCP wrapper would start.
+cat > bin/npx <<'SH'
+#!/bin/sh
+echo "$BACKLOG_API_KEY $*"
 SH
 chmod +x bin/* "$src/.install-1password.sh"
 # Fedora's pinned fj binary is installed separately from /usr/bin.
@@ -149,15 +160,21 @@ status=0
 "$wrap/fj" 42 >/dev/null || status=$?
 [ "$status" = 42 ]
 if compgen -G "$TMPDIR/tmp.*" >/dev/null; then exit 1; fi
+# The Backlog key is stored once too; its MCP wrapper reads it from the keyring.
+[ "$(<backlog-keyring)" = dummy-backlog ]
+[ "$("$wrap/backlog-mcp")" = 'dummy-backlog -y backlog-mcp-server' ]
 printf '%s\n' '#!/bin/sh' 'exit 1' > bin/op
 git config --global --add include.path '~/other.gitconfig'
 # Logged in already: an ordinary apply must not touch the vault.
 chezmoi apply
 [ "$("$wrap/fj")" = dummy-fj ]
-rm gh-keyring fj-keyring
+rm gh-keyring fj-keyring backlog-keyring
 chezmoi apply 2>err
 grep -q 'could not read the GitHub' err
 grep -q 'could not read the Forgejo' err
+grep -q 'could not read the Backlog' err
+if "$wrap/backlog-mcp" 2>err; then exit 1; fi
+grep -q 'no Backlog API key' err
 [ ! -e gh-keyring ] && [ ! -e fj-keyring ] || exit 1
 if "$wrap/fj" 2>err; then exit 1; fi
 grep -q 'no Forgejo token' err
@@ -167,6 +184,6 @@ grep -q 'no Forgejo token' err
 chezmoi init --apply --prompt --promptBool 'Enable 1Password=false'
 check_merge
 [ -s "$agent" ]
-[ ! -e "$wrap/gh" ] && [ ! -e "$wrap/fj" ] || exit 1
+[ ! -e "$wrap/gh" ] && [ ! -e "$wrap/fj" ] && [ ! -e "$wrap/backlog-mcp" ] || exit 1
 if git config --get commit.gpgsign; then exit 1; fi
-echo '1Password bootstrap, identity, gh and fj keyring and wrapper tests passed'
+echo '1Password bootstrap, identity, gh, fj and Backlog keyring and wrapper tests passed'

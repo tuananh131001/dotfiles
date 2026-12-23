@@ -105,6 +105,16 @@ panes do not prompt. After rotating the key, delete the stored copy
 (`security delete-generic-password -s brave-api-key` or
 `secret-tool clear service brave-api-key`) and run `chezmoi apply`.
 
+The Backlog API key works the same way. When the OS credential store has no
+`backlog-api-key` entry, `chezmoi apply` reads
+`op://Work/EI_BACKLOG_TOKEN/credential` once and stores it there. Point the
+Backlog MCP server at `~/.local/libexec/1password/backlog-mcp` (full path, with
+`BACKLOG_DOMAIN` in its `env`) instead of `op run`, so new agent sessions do not
+prompt. Any process running as you can read the stored key. After rotating it,
+delete the stored copy
+(`security delete-generic-password -s backlog-api-key` or
+`secret-tool clear service backlog-api-key`) and run `chezmoi apply`.
+
 Restart Fish after applying. It prepends `~/.local/libexec/1password` to `PATH`
 for `fj` and child processes; prepend it manually in other shells. The `fj`
 wrapper uses `FJ_TOKEN`, `FORGEJO_TOKEN` or the stored token, in that order,
