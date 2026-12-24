@@ -1,5 +1,6 @@
 - Use `agent-browser` for browser automation. Before the first use, run `agent-browser skills get core` and follow it.
 - GitHub in the browser (for example uploading images to a PR, which `gh` can't do): use `agent-browser --session github --restore` on every command. The signed-in login is saved there (since 2026-12-22). Run it headless. Only if the page shows a sign-in form, reopen with `--headed`, ask me to sign in, then close the window and go back to headless.
+- Ardia: for testing, use the `AGENTS` profile (`--profile AGENTS`), never the default one.
 - Use `mj` for Jenkins tasks. Before the first use, run `mj --skill` and follow its guidance. Jenkins is only reachable when the AWS VPN Client on this Mac is connected; if `mj` times out, ask me to connect it.
 - Chezmoi dotfiles (`~/.local/share/chezmoi`): always work, commit and push on `main`. Don't create or switch to feature branches there; if it's on another branch, merge it into `main` first.
 - Backlog: before creating a Backlog issue, show me the full draft (title, fields, description) and wait for my approval.
